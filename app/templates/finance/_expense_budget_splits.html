@@ -12,7 +12,8 @@
 <div class="expense-budget-splits" id="{{ prefix }}"
      data-total-selector="{{ total_input_selector or '' }}"
      data-initial='{{ initial_json or "[]" }}'
-     data-suggested="{{ suggested_item_id or '' }}">
+     data-suggested="{{ suggested_item_id or '' }}"
+     {% if compact %}data-compact="1"{% endif %}>
     <div class="d-flex justify-content-between align-items-center mb-1">
         <label class="small text-muted fw-bold mb-0">Статьи бюджета</label>
         <button type="button" class="btn btn-link btn-sm p-0 exp-split-add">+ статья</button>
@@ -30,15 +31,35 @@
 </div>
 <script>
 (function() {
-  if (window.ExpenseBudgetSplits) return;
+  // ver: hx-boost держит старый объект в памяти вкладки — обновляем API при новой версии.
+  var EXP_SPLIT_VER = 3;
+  if (window.ExpenseBudgetSplits && window.ExpenseBudgetSplits.ver === EXP_SPLIT_VER) {
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', function() {
+        window.ExpenseBudgetSplits.initAll(document);
+      });
+    } else {
+      window.ExpenseBudgetSplits.initAll(document);
+    }
+    return;
+  }
   window.ExpenseBudgetSplits = {
+    ver: EXP_SPLIT_VER,
     init: function(root) {
-      if (!root || root._expSplitReady) return;
-      root._expSplitReady = true;
+      if (!root) return;
       var rowsEl = root.querySelector('.exp-split-rows');
       var optTpl = root.querySelector('.exp-split-options');
       var addBtn = root.querySelector('.exp-split-add');
+      if (!rowsEl || !optTpl || !addBtn) return;
+      // Восстановление: флаг стоял, а строк нет (сломанный Select2 / swap) — переинициализация.
+      if (root._expSplitReady) {
+        if (rowsEl.querySelector('.exp-split-row')) return;
+        root._expSplitReady = false;
+        root._expSplitBound = false;
+      }
+      root._expSplitReady = true;
       var suggested = root.getAttribute('data-suggested') || '';
+      var compact = root.getAttribute('data-compact') === '1';
       var initial = [];
       try { initial = JSON.parse(root.getAttribute('data-initial') || '[]') || []; } catch (e) { initial = []; }
 
@@ -98,6 +119,24 @@
         });
         updateHint();
       }
+      function mountSelect2(sel) {
+        // На дашборде (compact) Select2 ломается: accordion/overflow:hidden → ширина 0,
+        // виджет «исчезает», «+ статья» кажется мёртвой. Там оставляем нативный select.
+        if (compact) return;
+        if (!(window.jQuery && jQuery.fn.select2)) return;
+        try {
+          if (jQuery(sel).hasClass('select2-hidden-accessible')) {
+            try { jQuery(sel).select2('destroy'); } catch (e0) {}
+          }
+          var $modal = jQuery(root).closest('.modal');
+          jQuery(sel).select2({
+            theme: 'bootstrap-5',
+            language: 'ru',
+            width: '100%',
+            dropdownParent: $modal.length ? $modal : jQuery(document.body)
+          });
+        } catch (e) {}
+      }
       // skipRecalc: при массовой загрузке initial не затирать суммы до всех строк
       function addRow(preset, skipRecalc) {
         preset = preset || {};
@@ -137,17 +176,7 @@
         amt.addEventListener('change', function() { updateHint(); });
         sel.addEventListener('change', function() { updateHint(); });
         rowsEl.appendChild(div);
-        if (window.jQuery && jQuery.fn.select2) {
-          try {
-            jQuery(sel).select2({
-              theme: 'bootstrap-5',
-              width: '100%',
-              dropdownParent: jQuery(root).closest('.modal').length
-                ? jQuery(root).closest('.modal')
-                : jQuery(document.body)
-            });
-          } catch (e) {}
-        }
+        mountSelect2(sel);
         if (!skipRecalc) recalc();
       }
 
@@ -183,20 +212,46 @@
         rowsEl.innerHTML = '';
       }
       root._expSplitReady = false;
+      root._expSplitBound = false;
       root.setAttribute('data-initial', JSON.stringify(splits || []));
       window.ExpenseBudgetSplits.init(root);
     },
     initAll: function(scope) {
-      (scope || document).querySelectorAll('.expense-budget-splits').forEach(function(el) {
+      var root = scope || document;
+      if (!root || !root.querySelectorAll) root = document;
+      // outerHTML swap: сам elt может быть .expense-budget-splits
+      if (root.classList && root.classList.contains('expense-budget-splits')) {
+        window.ExpenseBudgetSplits.init(root);
+      }
+      root.querySelectorAll('.expense-budget-splits').forEach(function(el) {
         window.ExpenseBudgetSplits.init(el);
       });
     }
   };
-  document.addEventListener('DOMContentLoaded', function() {
+  function bindLifecycle() {
+    if (window._expSplitLifecycleBound) return;
+    window._expSplitLifecycleBound = true;
+    document.addEventListener('DOMContentLoaded', function() {
+      window.ExpenseBudgetSplits.initAll(document);
+    });
+    document.addEventListener('htmx:afterSwap', function(evt) {
+      window.ExpenseBudgetSplits.initAll(evt.detail && evt.detail.elt ? evt.detail.elt : document);
+    });
+    document.addEventListener('htmx:afterSettle', function(evt) {
+      window.ExpenseBudgetSplits.initAll(evt.detail && evt.detail.elt ? evt.detail.elt : document);
+    });
+    // Accordion: после раскрытия секции добить пустые/сломанные блоки.
+    document.addEventListener('shown.bs.collapse', function(evt) {
+      window.ExpenseBudgetSplits.initAll(evt.target || document);
+    });
+  }
+  bindLifecycle();
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', function() {
+      window.ExpenseBudgetSplits.initAll(document);
+    });
+  } else {
     window.ExpenseBudgetSplits.initAll(document);
-  });
-  document.addEventListener('htmx:afterSwap', function(evt) {
-    window.ExpenseBudgetSplits.initAll(evt.detail && evt.detail.elt ? evt.detail.elt : document);
-  });
+  }
 })();
 </script>
