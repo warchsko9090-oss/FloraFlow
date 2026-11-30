@@ -103,11 +103,20 @@ def log_action(text):
         print(f"Log error: {e}")
 
 def get_or_create_stock(plant_id, size_id, field_id, year):
-    """Ищет запись остатка, если нет - создает нулевую."""
-    plant_id = int(plant_id)
-    size_id = int(size_id)
-    field_id = int(field_id)
-    year = int(year)
+    """Ищет запись остатка, если нет - создает нулевую.
+
+    int(None) раньше давал TypeError на отгрузке позиций без поля/года.
+    """
+    try:
+        plant_id = int(plant_id)
+        size_id = int(size_id)
+        field_id = int(field_id)
+        year = int(year)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f'get_or_create_stock: bad ids plant={plant_id!r} size={size_id!r} '
+            f'field={field_id!r} year={year!r}'
+        ) from exc
     stock = StockBalance.query.filter_by(plant_id=plant_id, size_id=size_id, field_id=field_id, year=year).first()
     if not stock:
         stock = StockBalance(plant_id=plant_id, size_id=size_id, field_id=field_id, year=year, quantity=0, price=0, purchase_price=0)

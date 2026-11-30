@@ -81,6 +81,13 @@ def _load(start: date, end: date):
         by_day[day] = {'tasks': [], 'ships': [], 'crew_off': False, 'brig_off': False}
         day += timedelta(days=1)
     for task in tasks:
+        # В снимок чата — только pending (как на календаре).
+        if (task.status or '') != 'pending':
+            continue
+        item = task.item
+        order = item.order if item else None
+        if not order or order.is_deleted or (order.status or '') in ('shipped', 'canceled', 'ghost'):
+            continue
         bucket = by_day.get(task.planned_date)
         if bucket is not None:
             bucket['tasks'].append(task)
@@ -657,3 +664,10 @@ def handle_callback(cb: dict) -> None:
                 edit_chat_message(chat_id, message_id, text, reply_markup=markup)
     except Exception:
         db.session.rollback()
+        try:
+            from flask import current_app
+            current_app.logger.exception(
+                'dig plan callback failed mode=%s raw=%s chat=%s', mode, raw, chat_id
+            )
+        except Exception:
+            pass

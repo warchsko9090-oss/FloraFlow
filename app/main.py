@@ -2069,6 +2069,133 @@ def bank_slip_file(slip_id):
     return send_file(io.BytesIO(blob), mimetype=mime, download_name=name)
 
 
+@bp.route('/admin/ai-memory', methods=['GET'])
+@login_required
+def ai_memory_page():
+    if current_user.role not in ('admin', 'executive'):
+        abort(403)
+    from app.models import AiTaskMemoryNote
+    live_notes = AiTaskMemoryNote.query.filter_by(kind='chat_week').count()
+    import_notes = AiTaskMemoryNote.query.filter(
+        AiTaskMemoryNote.kind.in_(('import_week', 'import_summary'))
+    ).count()
+    notes = (
+        AiTaskMemoryNote.query
+        .filter(AiTaskMemoryNote.kind.in_(('chat_week', 'import_week', 'import_summary', 'manual')))
+        .order_by(AiTaskMemoryNote.period_start.desc(), AiTaskMemoryNote.id.desc())
+        .limit(24)
+        .all()
+    )
+    return render_template(
+        'admin_ai_memory.html',
+        live_notes=live_notes,
+        import_notes=import_notes,
+        notes=notes,
+        today=msk_today().isoformat(),
+    )
+
+
+@bp.route('/admin/ai-memory/rebuild-live', methods=['POST'])
+@login_required
+def ai_memory_rebuild_live():
+    if current_user.role not in ('admin', 'executive'):
+        abort(403)
+    from app.ai_task_memory import rebuild_live_week_digests
+    raw_day = (request.form.get('week_day') or '').strip()
+    week_day = None
+    if raw_day:
+        try:
+            week_day = date.fromisoformat(raw_day)
+        except ValueError:
+            flash('Некорректная дата недели', 'warning')
+            return redirect(url_for('main.ai_memory_page'))
+    try:
+        stats = rebuild_live_week_digests(
+            week=week_day,
+            use_llm=bool(request.form.get('use_llm')),
+            user_id=current_user.id,
+        )
+    except Exception as exc:
+        current_app.logger.exception('ai memory rebuild live failed')
+        flash(f'Не удалось собрать выжимки: {exc}', 'danger')
+        return redirect(url_for('main.ai_memory_page'))
+    chans = stats.get('channels') or {}
+    flash(
+        f"Неделя {stats.get('week')}: каналов {len(chans)} — "
+        + ', '.join(f"{k}:{v.get('messages', 0)}" for k, v in chans.items())
+        if chans else f"Неделя {stats.get('week')}: в логах чатов пусто",
+        'success' if chans else 'warning',
+    )
+    return redirect(url_for('main.ai_memory_page'))
+
+
+@bp.route('/admin/ai-memory/import', methods=['POST'])
+@login_required
+def ai_memory_import():
+    if current_user.role not in ('admin', 'executive'):
+        abort(403)
+    from app.ai_task_memory import import_telegram_export
+    f = request.files.get('file')
+    if not f or not f.filename:
+        flash('Выберите result.json из экспорта Telegram', 'warning')
+        return redirect(url_for('main.ai_memory_page'))
+    try:
+        raw = f.read()
+        result = import_telegram_export(
+            raw,
+            user_id=current_user.id,
+            replace_chat=bool(request.form.get('replace_chat')),
+            use_llm=bool(request.form.get('use_llm')),
+        )
+    except Exception as exc:
+        current_app.logger.exception('ai memory import failed')
+        flash(f'Не удалось разобрать файл: {exc}', 'danger')
+        return redirect(url_for('main.ai_memory_page'))
+    if not result.get('ok'):
+        flash(result.get('error') or 'Импорт не удался', 'warning')
+    else:
+        flash(
+            f"Готово: просмотрено {result.get('scanned')}, "
+            f"в выжимки {result.get('kept')}, "
+            f"недель {result.get('weeks')} "
+            f"({result.get('chat_title') or result.get('chat_id') or 'чат'}).",
+            'success',
+        )
+    return redirect(url_for('main.ai_memory_page'))
+
+
+@bp.route('/api/tg_task/<int:task_id>/reject', methods=['POST'])
+@login_required
+def reject_tg_task_api(task_id):
+    """Админ/executive: «Не та задача» — закрыть и сохранить урок для AI."""
+    if current_user.role not in ('admin', 'executive'):
+        if request.headers.get('HX-Request'):
+            return (
+                '<div class="alert alert-danger py-2 small mb-0">Недостаточно прав</div>',
+                403,
+            )
+        return jsonify({'ok': False, 'error': 'forbidden'}), 403
+    task = TgTask.query.get_or_404(task_id)
+    comment = (request.form.get('comment') or '').strip()
+    if not comment:
+        comment = ((request.get_json(silent=True) or {}).get('comment') or '').strip()
+    from app.ai_task_memory import reject_tg_task
+    result = reject_tg_task(task, comment=comment, user_id=current_user.id)
+    done_html = """
+    <div class="card border-0 shadow-sm mb-3 bg-danger bg-opacity-10 text-center py-3 fade-me-in">
+        <h6 class="text-danger m-0"><i class="fas fa-flag"></i> Зафиксировано: задача не та</h6>
+    </div>
+    """
+    if request.headers.get('HX-Request'):
+        if result.get('ok'):
+            return done_html
+        return (
+            f'<div class="alert alert-warning py-2 small mb-0">{result.get("error") or "Ошибка"}</div>',
+            400,
+        )
+    return jsonify(result), (200 if result.get('ok') else 400)
+
+
 @bp.route('/api/feed/complete_tg_task', methods=['POST'])
 @login_required
 def complete_tg_task():
@@ -2638,6 +2765,15 @@ def _tg_resolve_mentions(text, mentions, id_map):
 
 @bp.route('/api/telegram/webhook', methods=['POST'])
 def telegram_webhook():
+    secret = (os.environ.get('TG_WEBHOOK_SECRET') or '').strip()
+    if secret:
+        got = (request.headers.get('X-Telegram-Bot-Api-Secret-Token') or '').strip()
+        if not got or got != secret:
+            return jsonify({'error': 'unauthorized'}), 401
+    elif (os.environ.get('FLASK_ENV') or '').lower() == 'production' or os.environ.get('BEHIND_PROXY'):
+        current_app.logger.warning(
+            'TG_WEBHOOK_SECRET не задан — webhook принимает любой POST. Задайте секрет и перерегистрируйте webhook.'
+        )
     data = request.get_json(silent=True) or {}
     return jsonify(process_telegram_update(data))
 
@@ -2653,6 +2789,13 @@ def process_telegram_update(data):
             handle_callback(cb)
         except Exception:
             current_app.logger.exception('dig plan callback')
+        return {'status': 'ok'}
+    if cb and str(cb.get('data') or '').startswith('idea:'):
+        try:
+            from app.tg_idea_inbox import handle_callback as idea_handle_callback
+            idea_handle_callback(cb)
+        except Exception:
+            current_app.logger.exception('idea inbox callback')
         return {'status': 'ok'}
 
     # 1) Извлекаем «сообщение» из любого типа апдейта (обычные, правки, каналы).
@@ -2729,6 +2872,17 @@ def process_telegram_update(data):
             current_app.logger.exception('tg_pay.handle_private_update failed')
             _tg_audit({**base_audit, 'stage': 'tg_pay_error', 'error': str(exc)})
 
+    # 2.3) Inbox идей админа: голос/текст → выжимка → flush в промпт.
+    if is_private:
+        try:
+            from app.tg_idea_inbox import handle_private_message as idea_handle_private
+            if idea_handle_private(msg):
+                _tg_audit({**base_audit, 'stage': 'tg_idea_inbox'})
+                return {'status': 'ok'}
+        except Exception as exc:
+            current_app.logger.exception('tg_idea_inbox.handle_private_message failed')
+            _tg_audit({**base_audit, 'stage': 'tg_idea_inbox_error', 'error': str(exc)})
+
     # 2.5) «Расходы Жемчужниково»: сообщения из этого чата не требуют упоминания
     # бота и идут НЕ в AI-агента, а в специализированный монитор расходов.
     # Это до шагов 3-5, потому что там фильтр на @FloraFlovvBot и на белый
@@ -2786,7 +2940,12 @@ def process_telegram_update(data):
     sender_for_ai = sender_label or 'Руководитель'
     try:
         from ai_tools_agent import process_telegram_message_with_ai
-        result_msg = process_telegram_message_with_ai(text_for_ai, sender_for_ai)
+        result_msg = process_telegram_message_with_ai(
+            text_for_ai,
+            sender_for_ai,
+            chat_id=chat_id,
+            tg_message_id=msg.get('message_id'),
+        )
         _tg_audit({**base_audit, 'stage': 'ai_ok', 'result': str(result_msg)})
     except Exception as exc:
         current_app.logger.exception('telegram webhook AI failed')
@@ -2800,6 +2959,7 @@ def process_telegram_update(data):
                 deadline=msk_today() + timedelta(days=1),
                 source='fallback',
                 action_type='info',
+                tg_chat_id=chat_id or None,
             ))
             db.session.commit()
         except Exception:
@@ -2966,7 +3126,10 @@ def telegram_set_webhook():
         ],
         'drop_pending_updates': False,
     }
-    secret = (request.values.get('secret') or '').strip()
+    secret = (
+        (request.values.get('secret') or '').strip()
+        or (os.environ.get('TG_WEBHOOK_SECRET') or '').strip()
+    )
     if secret:
         payload['secret_token'] = secret
     try:
@@ -3288,15 +3451,34 @@ def api_tg_task_reassign(task_id):
     return jsonify({'status': 'ok', 'id': task.id})
 
 
+# Чувствительные загрузки — только для залогиненных (счета, чеки, сканы).
+_PROTECTED_UPLOAD_PREFIXES = (
+    'invoices/', 'payments/', 'receipts/', 'ai_ops/', 'expense',
+    'passport', 'scans/', 'bank_', 'salary', 'hr_',
+)
+
+
 @bp.route('/uploads/<path:filename>')
 def serve_uploaded_file(filename):
+    from flask_login import current_user
+    # Нормализуем путь, режем path traversal
+    norm = (filename or '').replace('\\', '/').lstrip('/')
+    if '..' in norm.split('/'):
+        return "", 404
+    lower = norm.lower()
+    needs_auth = any(lower.startswith(p) or f'/{p}' in f'/{lower}' for p in _PROTECTED_UPLOAD_PREFIXES)
+    if needs_auth and not current_user.is_authenticated:
+        return "", 401
     try:
         response = send_from_directory(
             current_app.config['UPLOAD_FOLDER'],
-            filename,
+            norm,
             max_age=60 * 60 * 24 * 30,
         )
-        response.headers['Cache-Control'] = 'public, max-age=2592000, immutable'
+        if needs_auth:
+            response.headers['Cache-Control'] = 'private, no-store'
+        else:
+            response.headers['Cache-Control'] = 'public, max-age=2592000, immutable'
         return response
     except (OSError, FileNotFoundError):
         return "", 404
@@ -3715,7 +3897,8 @@ def inject_global_vars():
     #   3) дайджест (только admin/executive, свой): → today
     counts = {'today': 0, 'overdue': 0}
     try:
-        if current_user.is_authenticated:
+        # Вне HTTP (TG poller / render_template без request) current_user может быть None.
+        if current_user and getattr(current_user, 'is_authenticated', False):
             today = msk_today()
             role = (current_user.role or '')
 

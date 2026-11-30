@@ -9,16 +9,19 @@ from app.models import (
     db, Order, OrderItem, DiggingLog, Client, Plant, Size, Field, TimeLog, ActionLog,
     DiggingTask, ShipmentPlan, DiggingCalendarMark,
 )
+
+# Теги заказов, которые не показываем в «Ждут плана» (сезонный резерв и т.п.).
+_LEFT_COLUMN_EXCLUDED_TAGS = frozenset({'весна 2027'})
 from app.utils import msk_now, msk_today, log_action, natural_key
 import requests # <--- ДОБАВИЛИ ИМПОРТ
 import os       # <--- ДОБАВЛЯЕМ ДЛЯ РАБОТЫ С СЕКРЕТАМИ
 
 from app.telegram import send_message as _tg_send
 
-# План выкопки: кто видит календарь.
-_PLANNING_ROLES = ('admin', 'user', 'executive', 'shop_manager')
-# Отгрузки и выходные бригады/бригадира: админ, руководитель и user (менеджер).
-_CALENDAR_EDIT_ROLES = ('admin', 'executive', 'user')
+# План выкопки: производство — admin/руководитель/менеджер (user1) / бригадир (user2).
+_PLANNING_ROLES = ('admin', 'user', 'user2', 'brigadier', 'executive', 'shop_manager')
+# Отгрузки и выходные на календаре — те же роли производства.
+_CALENDAR_EDIT_ROLES = ('admin', 'executive', 'user', 'user2', 'brigadier', 'shop_manager')
 
 _MARK_KIND_LABELS = {
     DiggingCalendarMark.KIND_CREW_OFF: 'Выходной рабочей бригады',
@@ -36,6 +39,39 @@ def _can_edit_shipment(user) -> bool:
 
 def _can_edit_calendar_marks(user) -> bool:
     return _can_edit_shipment(user)
+
+
+def _item_awaits_shipment(item) -> bool:
+    """Позиция ещё не полностью отгружена (есть что везти)."""
+    if item is None:
+        return False
+    qty = int(item.quantity or 0)
+    if qty <= 0:
+        return False
+    return int(item.shipped_quantity or 0) < qty
+
+
+def _dig_tasks_on_calendar_for_range(first_day, last_day):
+    """На сетке календаря — только pending (ещё копать).
+
+    Выкопанные без даты отгрузки — слева в «Ждут плана»;
+    с датой отгрузки — красная метка ShipmentPlan, не дублируем слева.
+    """
+    return (
+        DiggingTask.query
+        .options(
+            joinedload(DiggingTask.item).joinedload(OrderItem.plant),
+            joinedload(DiggingTask.item).joinedload(OrderItem.size),
+            joinedload(DiggingTask.item).joinedload(OrderItem.field),
+            joinedload(DiggingTask.item).joinedload(OrderItem.order).joinedload(Order.client),
+        )
+        .filter(
+            DiggingTask.planned_date >= first_day,
+            DiggingTask.planned_date <= last_day,
+            DiggingTask.status == 'pending',
+        )
+        .all()
+    )
 
 
 def _toggle_calendar_mark(planned_date, kind: str, user_id: int | None) -> tuple[bool, str]:
@@ -99,7 +135,11 @@ def _upsert_shipment_plan(order_id: int, planned_date, comment: str | None, user
 def clear_plan_after_ship(order) -> None:
     """После отгрузки по системе: закрыть план выкопки по полностью
     отгруженным позициям; если заказ целиком отгружен — снять дату
-    отгрузки из календаря. Без отдельного commit (в той же транзакции)."""
+    отгрузки из календаря. Без отдельного commit (в той же транзакции).
+
+    Выкопанные (done) без плана отгрузки — слева в «Ждут плана»;
+    с планом отгрузки — только красная метка в календаре.
+    """
     if not order:
         return
     fully_shipped_item_ids = [
@@ -1114,11 +1154,7 @@ def build_planning_weeks(center_monday, weeks_before=8, weeks_after=8):
     today = msk_today()
     first_monday = center_monday - timedelta(weeks=weeks_before)
     last_sunday = center_monday + timedelta(weeks=weeks_after, days=6)
-    tasks = DiggingTask.query.filter(
-        DiggingTask.planned_date >= first_monday,
-        DiggingTask.planned_date <= last_sunday,
-        DiggingTask.status == 'pending',
-    ).all()
+    tasks = _dig_tasks_on_calendar_for_range(first_monday, last_sunday)
     ship_plans = (
         ShipmentPlan.query
         .options(joinedload(ShipmentPlan.order).joinedload(Order.items))
@@ -1203,7 +1239,7 @@ def build_planning_weeks(center_monday, weeks_before=8, weeks_after=8):
                 'is_today': d == today,
                 'is_weekend': d.weekday() >= 5,
                 'tasks_count': len(day_tasks),
-                'total_plants': sum(t.planned_qty for t in day_tasks),
+                'total_plants': sum((t.planned_qty or 0) for t in day_tasks),
                 'orders_groups': orders_groups,
                 'clients_summary': clients_summary,
                 'shipments': day_ships,
@@ -1343,34 +1379,75 @@ def digging_planning():
     # 1. СОБИРАЕМ ЗАКАЗЫ ДЛЯ ЛЕВОЙ КОЛОНКИ (Ждут распределения)
     # ready тоже: если после полной выкопки в заказ добавили объём, статус
     # мог остаться «Готов», а копать ещё есть.
-    active_orders = Order.query.filter(
-        Order.status.in_(['reserved', 'in_progress', 'ready']),
-        Order.is_deleted == False,
-        Order.archived_at.is_(None),
-    ).order_by(Order.date).all()
+    # Не слева: тег «Весна 2027»; объём уже в плане выкопки; дата отгрузки уже в плане.
+    active_orders = (
+        Order.query
+        .options(
+            joinedload(Order.tag),
+            joinedload(Order.shipment_plans),
+            joinedload(Order.items).joinedload(OrderItem.digging_tasks),
+            joinedload(Order.items).joinedload(OrderItem.plant),
+            joinedload(Order.items).joinedload(OrderItem.size),
+            joinedload(Order.items).joinedload(OrderItem.field),
+            joinedload(Order.client),
+        )
+        .filter(
+            Order.status.in_(['reserved', 'in_progress', 'ready']),
+            Order.is_deleted == False,
+            Order.archived_at.is_(None),
+        )
+        .order_by(Order.date)
+        .all()
+    )
     orders_to_plan = []
 
     for o in active_orders:
+        tag_name = ((o.tag.name if o.tag else '') or '').strip().lower()
+        if tag_name in _LEFT_COLUMN_EXCLUDED_TAGS:
+            continue
+
+        has_ship_plan = bool(o.shipment_plans)
         left_for_order = 0
-        items_preview = []  # детализация позиций, у которых осталось что копать
+        awaiting_ship = 0  # выкопано, отгрузка ещё не в плане — только слева
+        items_preview = []
         for i in o.items:
-            planned_qty = sum(t.planned_qty for t in i.digging_tasks if t.status == 'pending')
-            left_to_plan = i.quantity - i.dug_total - planned_qty
+            planned_qty = sum((t.planned_qty or 0) for t in i.digging_tasks if t.status == 'pending')
+            qty = int(i.quantity or 0)
+            dug = int(i.dug_total or 0)
+            shipped = int(i.shipped_quantity or 0)
+            left_to_plan = qty - dug - planned_qty
+            unshipped = max(0, qty - shipped)
             if left_to_plan > 0:
+                # Ещё не стоит в плане выкопки → слева.
                 left_for_order += left_to_plan
                 items_preview.append({
                     'plant': i.plant.name if i.plant else '—',
                     'size': i.size.name if i.size else '—',
                     'field': i.field.name if i.field else '—',
                     'left': left_to_plan,
-                    'total': i.quantity,
-                    'dug': i.dug_total or 0,
+                    'total': qty,
+                    'dug': dug,
                     'planned': planned_qty,
+                    'awaiting_ship': False,
+                })
+            elif dug > 0 and unshipped > 0 and not has_ship_plan:
+                # Выкопано, даты отгрузки в плане ещё нет → слева.
+                # Если отгрузка уже в календаре — карточку не рисуем.
+                awaiting_ship += unshipped
+                items_preview.append({
+                    'plant': i.plant.name if i.plant else '—',
+                    'size': i.size.name if i.size else '—',
+                    'field': i.field.name if i.field else '—',
+                    'left': unshipped,
+                    'total': qty,
+                    'dug': dug,
+                    'planned': planned_qty,
+                    'awaiting_ship': True,
                 })
 
-        if left_for_order > 0:
-            # Временные атрибуты для шаблона.
-            o.left_to_plan = left_for_order
+        if left_for_order > 0 or awaiting_ship > 0:
+            o.left_to_plan = left_for_order if left_for_order > 0 else awaiting_ship
+            o.awaiting_ship_only = left_for_order == 0 and awaiting_ship > 0
             o.items_preview = items_preview
             orders_to_plan.append(o)
 
@@ -1423,8 +1500,8 @@ def get_order_plan_form(order_id, date_str):
     items_html = ""
     
     for i in order.items:
-        planned_qty = sum(t.planned_qty for t in i.digging_tasks if t.status == 'pending')
-        left_to_plan = i.quantity - i.dug_total - planned_qty
+        planned_qty = sum((t.planned_qty or 0) for t in i.digging_tasks if t.status == 'pending')
+        left_to_plan = int(i.quantity or 0) - int(i.dug_total or 0) - planned_qty
         
         if left_to_plan > 0:
             items_html += f"""
@@ -1642,7 +1719,7 @@ def _render_day_details_html(target_date):
                             {t.item.plant.name} <span class="badge bg-light text-dark border ms-1" style="font-size: 0.9rem; vertical-align: middle;">{t.item.size.name}</span>
                         </div>
                         <div class="badge bg-secondary px-2 py-1 shadow-sm fw-normal">
-                            <i class="fas fa-map-marker-alt opacity-75 me-1"></i>Поле {t.item.field.name}
+                            <i class="fas fa-map-marker-alt opacity-75 me-1"></i>Поле {t.item.field.name if t.item.field else '—'}
                         </div>
                     </div>
                     <div class="text-end">

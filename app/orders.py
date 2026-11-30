@@ -21,6 +21,7 @@ from app.utils import (
     get_actual_price,
     log_action,
     natural_key,
+    size_natural_key,
     dateru,
     parse_iso_date,
 )
@@ -96,13 +97,14 @@ def _tag_wash_bg(raw, strength=0.14):
 from app.telegram import send_message as _tg_send_msg, send_photo as _tg_send_photo, send_photo_album as _tg_send_photo_album
 
 def send_tg_message_orders(text):
-    _tg_send_msg(text, chat_type="orders")
+    """Returns (ok, detail) from telegram.send_message."""
+    return _tg_send_msg(text, chat_type="orders")
 
 def send_tg_photo_orders(photo_path, caption=""):
-    _tg_send_photo(photo_path, caption, chat_type="orders")
+    return _tg_send_photo(photo_path, caption, chat_type="orders")
 
 def send_tg_photo_album_orders(photo_paths):
-    _tg_send_photo_album(photo_paths, chat_type="orders")
+    return _tg_send_photo_album(photo_paths, chat_type="orders")
 # ---------------------------------
 
 
@@ -3958,11 +3960,26 @@ def order_ship(order_id):
     o = Order.query.get_or_404(order_id)
     return_to = request.form.get('return_to') or request.args.get('return_to')
     if return_to == 'None': return_to = None
-    item_id = int(request.form.get('item_id'))
-    qty = int(request.form.get('quantity'))
-    item = OrderItem.query.get(item_id)
-
     is_xhr = request.headers.get('X-Requested-With') == 'XMLHttpRequest'
+    # int(None) → TypeError; пустая/битая форма не должна валить 500.
+    try:
+        item_id = int(request.form.get('item_id'))
+        qty = int(request.form.get('quantity'))
+    except (TypeError, ValueError):
+        if is_xhr:
+            return jsonify({'status': 'error', 'message': 'bad_form'}), 400
+        flash('Не указаны позиция или количество для отгрузки.', 'danger')
+        if return_to:
+            return redirect(return_to)
+        return redirect(url_for('orders.order_detail', order_id=order_id))
+    item = OrderItem.query.get(item_id)
+    if not item or item.order_id != o.id:
+        if is_xhr:
+            return jsonify({'status': 'error', 'message': 'bad_item'}), 400
+        flash('Позиция заказа не найдена.', 'danger')
+        if return_to:
+            return redirect(return_to)
+        return redirect(url_for('orders.order_detail', order_id=order_id))
 
     # Защита от дублей: если только что (в пределах 30 сек) уже была создана
     # точно такая же отгрузка по этой позиции (совпадают plant/size/field/year
@@ -4024,11 +4041,19 @@ def order_ship(order_id):
 
         db.session.add(DocumentRow(document_id=doc.id, plant_id=item.plant_id, size_id=item.size_id, field_from_id=item.field_id, year=item.year, quantity=qty))
 
-        from app.utils import get_or_create_stock
-        stock = get_or_create_stock(item.plant_id, item.size_id, item.field_id, item.year)
-        stock.quantity -= qty
+        from app.utils import get_or_create_stock, field_skips_stock_check
+        # Без поля/года get_or_create_stock(int(None)) давал TypeError — услуги/внесклад.
+        if (
+            item.plant_id is not None
+            and item.size_id is not None
+            and item.field_id is not None
+            and item.year is not None
+            and not field_skips_stock_check(item.field_id)
+        ):
+            stock = get_or_create_stock(item.plant_id, item.size_id, item.field_id, item.year)
+            stock.quantity = int(stock.quantity or 0) - qty
 
-        item.shipped_quantity += qty
+        item.shipped_quantity = int(item.shipped_quantity or 0) + qty
 
         if not o.project_id:
             from app.finance import resolve_project_id_for_yard_fields
@@ -4037,7 +4062,8 @@ def order_ship(order_id):
                 o.project_id = linked
 
         if o.status == 'reserved': o.status = 'in_progress'
-        if all(i.shipped_quantity >= i.quantity for i in o.items): o.status = 'shipped'
+        if all(int(i.shipped_quantity or 0) >= int(i.quantity or 0) for i in o.items):
+            o.status = 'shipped'
 
         from app.digging import clear_plan_after_ship
         clear_plan_after_ship(o)
@@ -4372,9 +4398,18 @@ def send_shipment_report(order_id):
 
     report_lines = []
     report_lines.append(f"🚚 <b>Отгрузка по заказу #{o.id}</b>")
-    report_lines.append(f"👤 <b>Клиент:</b> {o.client.name}")
+    client_name = o.client.name if o.client else '—'
+    report_lines.append(f"👤 <b>Клиент:</b> {client_name}")
 
-    total_sum = sum(item.sum for item in o.items)
+    try:
+        total_sum = sum((item.price or 0) * (item.quantity or 0) for item in o.items)
+    except TypeError:
+        total_sum = 0
+        for item in o.items or []:
+            try:
+                total_sum += (item.price or 0) * (item.quantity or 0)
+            except TypeError:
+                continue
     report_lines.append(f"💰 <b>Сумма заказа:</b> {total_sum:,.0f} ₽".replace(',', ' '))
 
     if comment:
@@ -4410,7 +4445,7 @@ def send_shipment_report(order_id):
         for (_, _), v in today_agg.items():
             today_by_plant.setdefault(v['plant'], []).append(v)
         for plant_name in sorted(today_by_plant.keys(), key=lambda s: s.lower()):
-            sizes = sorted(today_by_plant[plant_name], key=lambda x: natural_key(x['size'] or ''))
+            sizes = sorted(today_by_plant[plant_name], key=lambda x: size_natural_key(x['size'] or ''))
             report_lines.append(f"       🌲 <b>{plant_name}</b>")
             for s in sizes:
                 report_lines.append(f"              ✅  {s['size']} ➔ {s['qty']} шт")
@@ -4440,7 +4475,7 @@ def send_shipment_report(order_id):
     for v in status_agg.values():
         status_by_plant.setdefault(v['plant'], []).append(v)
     for plant_name in sorted(status_by_plant.keys(), key=lambda s: s.lower()):
-        sizes = sorted(status_by_plant[plant_name], key=lambda x: natural_key(x['size'] or ''))
+        sizes = sorted(status_by_plant[plant_name], key=lambda x: size_natural_key(x['size'] or ''))
         report_lines.append(f"       🌲 <b>{plant_name}</b>")
         for s in sizes:
             plan = s['plan']
@@ -4453,19 +4488,33 @@ def send_shipment_report(order_id):
 
     msg = "\n".join(report_lines)
     
-    # 3. Отправка в ТГ
-    # Сначала отправляем фото АЛЬБОМОМ
+    # 3. Отправка в ТГ (проверяем ok — иначе после cutover на дом молча «успех»)
+    errors = []
     if saved_photos:
-        send_tg_photo_album_orders(saved_photos)
-        time.sleep(1)
-        
-    # Затем отправляем текстовый отчет
-    send_tg_message_orders(msg)
+        ok_album, err_album = send_tg_photo_album_orders(saved_photos)
+        if not ok_album:
+            errors.append(f'фото: {err_album}')
+        else:
+            time.sleep(1)
+
+    ok_msg, err_msg = send_tg_message_orders(msg)
+    if not ok_msg:
+        errors.append(f'текст: {err_msg}')
+
+    if errors:
+        detail = '; '.join(str(e) for e in errors)[:500]
+        flash(f'Не удалось отправить отчёт в Telegram: {detail}', 'danger')
+        current_app.logger.warning(
+            'send_shipment_report order=%s failed: %s', o.id, detail
+        )
+        if return_to:
+            return redirect(return_to)
+        return redirect(url_for('orders.order_detail', order_id=order_id))
+
     _notify_accountant_shipment(o, msg)
-    
     flash('Отчет об отгрузке успешно отправлен в Telegram!', 'success')
     log_action(f"Отправил отчет об отгрузке в ТГ по заказу #{o.id}")
-    
+
     if return_to:
         return redirect(return_to)
     return redirect(url_for('orders.order_detail', order_id=order_id))

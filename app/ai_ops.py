@@ -2044,7 +2044,13 @@ def post_shipment_draft(draft: OpsActionDraft, *, user_id: int | None = None) ->
             quantity=left,
         ))
         from app.utils import field_skips_stock_check
-        if not field_skips_stock_check(item.field_id):
+        if (
+            item.plant_id is not None
+            and item.size_id is not None
+            and item.field_id is not None
+            and item.year is not None
+            and not field_skips_stock_check(item.field_id)
+        ):
             stock = get_or_create_stock(item.plant_id, item.size_id, item.field_id, item.year)
             stock.quantity = int(stock.quantity or 0) - left
         item.shipped_quantity = int(item.shipped_quantity or 0) + left
@@ -2866,12 +2872,17 @@ def reject_ops_draft(
     draft.payload_json = json.dumps(pl, ensure_ascii=False)
     if draft.task_id:
         t = TgTask.query.get(draft.task_id)
-        if t and t.status in ('new', 'snoozed'):
-            t.status = 'done'
-            t.completed_at = msk_now()
-            t.completed_by_id = user_id
+        if t:
             note = f'[не та] {comment}'
             t.details = ((t.details or '') + '\n' + note).strip()[:4000]
+            t.reject_comment = comment[:2000]
+            t.rejected_at = msk_now()
+            t.rejected_by_id = user_id
+            t.updated_at = msk_now()
+            if t.status in ('new', 'snoozed'):
+                t.status = 'done'
+                t.completed_at = msk_now()
+                t.completed_by_id = user_id
     db.session.commit()
     try:
         current_app.logger.info(
