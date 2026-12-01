@@ -66,8 +66,7 @@ if ($ts) {
   } else { Write-Ok 'Tailscale Running' }
 }
 
-# 3) Приложения через планировщик
-# 3) Local Telegram SOCKS before ERP
+# 3) Local Telegram SOCKS before ERP (START-ALL path, not only AtStartup)
 Start-FfTask 'FloraFlow-TG-SocksEgress'
 
 # 4) Apps via scheduler
