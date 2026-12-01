@@ -1,0 +1,131 @@
+# FloraFlow home HTTPS
+# ERP:  {$FLORAFLOW_DOMAIN} → 127.0.0.1:5000
+# Shop: knyajestvo.ru → 127.0.0.1:5001
+#
+# Keenetic: 80→80, 443→443; если провайдер режет 443 — 8443→8443
+#
+# Logs: set FLORAFLOW_LOG_DIR (start-caddy.ps1 sets it to <repo>/logs).
+# Native Caddy roll: keep ~7 days (168h). Process stdout/stderr → logs/caddy/caddy-YYYY-MM-DD.log
+
+{
+	log {
+		output file {$FLORAFLOW_LOG_DIR}/caddy/caddy-server.log {
+			roll_size 50MiB
+			roll_keep 14
+			roll_keep_for 168h
+			roll_local_time
+		}
+	}
+}
+
+# HTTP без редиректа — Amvera-дверь ERP/TG (прокси Miami → белый IP:80)
+http://{$FLORAFLOW_DOMAIN} {
+	encode gzip
+	log {
+		output file {$FLORAFLOW_LOG_DIR}/caddy/access-erp-http.log {
+			roll_size 50MiB
+			roll_keep 14
+			roll_keep_for 168h
+			roll_local_time
+		}
+	}
+	reverse_proxy 127.0.0.1:5000
+}
+
+{$FLORAFLOW_DOMAIN} {
+	encode gzip
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "geolocation=(), microphone=(), camera=()"
+		-Server
+	}
+	log {
+		output file {$FLORAFLOW_LOG_DIR}/caddy/access-erp.log {
+			roll_size 50MiB
+			roll_keep 14
+			roll_keep_for 168h
+			roll_local_time
+		}
+	}
+	reverse_proxy 127.0.0.1:5000
+}
+
+{$FLORAFLOW_DOMAIN}:8443 {
+	encode gzip
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "geolocation=(), microphone=(), camera=()"
+		-Server
+	}
+	log {
+		output file {$FLORAFLOW_LOG_DIR}/caddy/access-erp-8443.log {
+			roll_size 50MiB
+			roll_keep 14
+			roll_keep_for 168h
+			roll_local_time
+		}
+	}
+	reverse_proxy 127.0.0.1:5000
+}
+
+# HTTP без редиректа — для Amvera-«двери» (прокси с Miami на белый IP:80)
+http://knyajestvo.ru, http://www.knyajestvo.ru {
+	encode gzip
+	log {
+		output file {$FLORAFLOW_LOG_DIR}/caddy/access-shop-http.log {
+			roll_size 50MiB
+			roll_keep 14
+			roll_keep_for 168h
+			roll_local_time
+		}
+	}
+	reverse_proxy 127.0.0.1:5001
+}
+
+knyajestvo.ru, www.knyajestvo.ru {
+	encode gzip
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "geolocation=(), microphone=(), camera=()"
+		-Server
+	}
+	log {
+		output file {$FLORAFLOW_LOG_DIR}/caddy/access-shop.log {
+			roll_size 50MiB
+			roll_keep 14
+			roll_keep_for 168h
+			roll_local_time
+		}
+	}
+	reverse_proxy 127.0.0.1:5001
+}
+
+knyajestvo.ru:8443, www.knyajestvo.ru:8443 {
+	encode gzip
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "geolocation=(), microphone=(), camera=()"
+		-Server
+	}
+	log {
+		output file {$FLORAFLOW_LOG_DIR}/caddy/access-shop-8443.log {
+			roll_size 50MiB
+			roll_keep 14
+			roll_keep_for 168h
+			roll_local_time
+		}
+	}
+	reverse_proxy 127.0.0.1:5001
+}

@@ -36,6 +36,13 @@ backups/
 floraflow.dump
 floraflow.sql
 
+# Home-server process/access logs (7-day retention on disk)
+logs/**
+!logs/README.md
+!logs/.gitkeep
+failover/watch-task.log
+failover/watch-*.log
+
 # IDE / OS
 .cursor/
 .vscode/
