@@ -48,6 +48,7 @@ Write-Host '=== FloraFlow START-ALL ===' -ForegroundColor Cyan
 Start-FfTask 'FloraFlow-ERP'
 Start-FfTask 'FloraFlow-Shop'
 Start-FfTask 'FloraFlow-Caddy'
+Start-FfTask 'FloraFlow-TG-SocksEgress'
 Start-FfTask 'FloraFlow-Failover-Watch'
 Start-FfTask 'FloraFlow-EgressProxy'
 Start-FfTask 'FloraFlow-Logs-Cleanup'

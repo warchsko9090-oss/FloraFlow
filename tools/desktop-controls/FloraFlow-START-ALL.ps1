@@ -67,6 +67,10 @@ if ($ts) {
 }
 
 # 3) Приложения через планировщик
+# 3) Local Telegram SOCKS before ERP
+Start-FfTask 'FloraFlow-TG-SocksEgress'
+
+# 4) Apps via scheduler
 Start-FfTask 'FloraFlow-ERP'
 Start-FfTask 'FloraFlow-Shop'
 Start-FfTask 'FloraFlow-Caddy'
