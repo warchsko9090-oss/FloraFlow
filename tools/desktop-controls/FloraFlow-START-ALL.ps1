@@ -3,7 +3,7 @@
   FloraFlow — ВКЛЮЧИТЬ всё нужное для продакшена:
   Postgres, Tailscale, ERP, Shop, Caddy, Failover-Watch.
   Happ/full-tunnel НЕ включаем (ломает входящий HTTPS).
-  Логи пишут start-*.ps1 в C:\FloraFlow\logs\ (7 дней).
+  Логи: C:\FloraFlow\logs\ (7 дней). Полный бэкап: D:\FloraFlow-backups\YYYY-MM-DD\ (03:00, 7 дней).
 #>
 $ErrorActionPreference = 'Continue'
 $Host.UI.RawUI.WindowTitle = 'FloraFlow ВКЛЮЧИТЬ'
@@ -26,18 +26,37 @@ function Start-FfTask([string]$name) {
   }
 }
 
+$AppRoot = 'C:\FloraFlow'
+$hereControls = $PSScriptRoot
+if ($hereControls -and (Test-Path (Join-Path (Split-Path $hereControls) '..\scripts'))) {
+  # tools\desktop-controls → repo root
+  $repoGuess = Split-Path (Split-Path $hereControls)
+  if (Test-Path (Join-Path $repoGuess 'scripts\ensure-server-ops-tasks.ps1')) {
+    $AppRoot = $repoGuess
+  }
+}
+
 Write-Host ''
 Write-Host '=== FloraFlow ВКЛЮЧИТЬ ===' -ForegroundColor Cyan
 Write-Host ("Время: {0}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
 Write-Host ''
 
-# Log root (start scripts also create it; this is for visibility)
-$logRoot = 'C:\FloraFlow\logs'
-try {
-  New-Item -ItemType Directory -Force -Path $logRoot | Out-Null
-  Write-Ok "Логи → $logRoot (erp/shop/caddy/failover, 7 дней)"
-} catch {
-  Write-Warn "Не удалось создать $logRoot : $($_.Exception.Message)"
+# 0) After power-loss: re-ensure log dirs + Logs-Cleanup + Full-Daily-Backup schtasks
+$ensure = Join-Path $AppRoot 'scripts\ensure-server-ops-tasks.ps1'
+if (Test-Path -LiteralPath $ensure) {
+  try {
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ensure
+  } catch {
+    Write-Warn "ensure-server-ops-tasks: $($_.Exception.Message)"
+  }
+} else {
+  $logRoot = Join-Path $AppRoot 'logs'
+  try {
+    New-Item -ItemType Directory -Force -Path $logRoot | Out-Null
+    Write-Ok "Логи → $logRoot (erp/shop/caddy/failover, 7 дней)"
+  } catch {
+    Write-Warn "Не удалось создать $logRoot : $($_.Exception.Message)"
+  }
 }
 
 # 1) Postgres
@@ -104,6 +123,7 @@ if ($vpn) {
 Write-Host ''
 Write-Host 'Готово. Сайт: https://knyajestvo.ru/  ERP: https://erp.floraflow.netcraze.link/' -ForegroundColor Cyan
 Write-Host 'Ошибки: Get-Content C:\FloraFlow\logs\erp\erp-$(Get-Date -Format yyyy-MM-dd).log -Tail 80' -ForegroundColor DarkGray
+Write-Host 'Бэкапы: D:\FloraFlow-backups\YYYY-MM-DD\  (задача FloraFlow-Full-Daily-Backup, 03:00)' -ForegroundColor DarkGray
 if ($Host.Name -eq 'ConsoleHost' -and -not $env:FLORAFLOW_START_ALL_NO_PAUSE) {
   Read-Host 'Enter — закрыть'
 }
