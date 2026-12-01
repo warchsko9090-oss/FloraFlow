@@ -1,26 +1,31 @@
 ﻿#Requires -Version 5.1
 <#
   FloraFlow — start production stack via scheduled tasks (same as desktop START-ALL).
-  Also ensures log root exists and optionally registers daily log cleanup.
+  Ensures log dirs + Logs-Cleanup + Full-Daily-Backup tasks are registered, then
+  delegates to tools\desktop-controls\FloraFlow-START-ALL.ps1 when present.
 #>
 param(
-  [switch]$RegisterLogCleanup
+  [switch]$SkipEnsureOpsTasks
 )
 
 $ErrorActionPreference = 'Continue'
 $Host.UI.RawUI.WindowTitle = 'FloraFlow START-ALL'
 
-. (Join-Path $PSScriptRoot 'server-log.ps1')
-$logRoot = Get-FloraFlowLogRoot
-New-Item -ItemType Directory -Force -Path $logRoot | Out-Null
-Write-Host "Logs → $logRoot (keep $(Get-FloraFlowKeepDays) days)"
-
-if ($RegisterLogCleanup) {
-  & (Join-Path $PSScriptRoot 'cleanup-server-logs.ps1') -RegisterSchedule
+if (-not $SkipEnsureOpsTasks) {
+  $ensure = Join-Path $PSScriptRoot 'ensure-server-ops-tasks.ps1'
+  if (Test-Path -LiteralPath $ensure) {
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ensure
+  } else {
+    . (Join-Path $PSScriptRoot 'server-log.ps1')
+    $logRoot = Get-FloraFlowLogRoot
+    New-Item -ItemType Directory -Force -Path $logRoot | Out-Null
+    Write-Host "Logs → $logRoot (keep $(Get-FloraFlowKeepDays) days)"
+  }
 }
 
 $desktop = Join-Path (Split-Path -Parent $PSScriptRoot) 'tools\desktop-controls\FloraFlow-START-ALL.ps1'
 if (Test-Path -LiteralPath $desktop) {
+  $env:FLORAFLOW_START_ALL_NO_PAUSE = '1'
   & $desktop
   return
 }
@@ -51,7 +56,6 @@ Start-FfTask 'FloraFlow-Shop'
 Start-FfTask 'FloraFlow-Caddy'
 Start-FfTask 'FloraFlow-Failover-Watch'
 Start-FfTask 'FloraFlow-EgressProxy'
-Start-FfTask 'FloraFlow-Logs-Cleanup'
 
 Write-Host ''
 Write-Host 'Ждём порты...' -ForegroundColor White

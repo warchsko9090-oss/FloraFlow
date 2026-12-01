@@ -54,24 +54,33 @@ if ((Test-Path $shop) -and (Test-Path (Join-Path $ShopRoot "wsgi.py"))) {
   Write-Host "WARN: Shop не зарегистрирован (нет $shop или $ShopRoot\wsgi.py)" -ForegroundColor Yellow
 }
 
-# Бэкап Postgres (если скрипт умеет -RegisterSchedule)
-$bak = Join-Path $AppRoot "scripts\backup-pg-daily.ps1"
-if (Test-Path $bak) {
-  Write-Host "Регистрация бэкапа (нужен %USERPROFILE%\.floraflow\backup-pg.env с DATABASE_URL)..."
+# Полный дневной бэкап + очистка логов (идемпотентно; также из START-ALL)
+$ensure = Join-Path $AppRoot "scripts\ensure-server-ops-tasks.ps1"
+if (Test-Path $ensure) {
+  Write-Host "Регистрация логов + полного бэкапа (D:\FloraFlow-backups, 03:00, 7 дней)..."
   try {
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $bak -RegisterSchedule
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $ensure
   } catch {
-    Write-Host "Бэкап не зарегистрирован: $($_.Exception.Message)" -ForegroundColor Yellow
-    Write-Host "Позже: powershell -File $bak -RegisterSchedule"
+    Write-Host "ensure-server-ops-tasks: $($_.Exception.Message)" -ForegroundColor Yellow
   }
-}
-
-if (Test-Path $cleanup) {
-  Write-Host "Регистрация очистки логов (7 дней)..."
-  try {
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $cleanup -RegisterSchedule
-  } catch {
-    Write-Host "Очистка логов не зарегистрирована: $($_.Exception.Message)" -ForegroundColor Yellow
+} else {
+  $bak = Join-Path $AppRoot "scripts\backup-full-daily.ps1"
+  if (-not (Test-Path $bak)) { $bak = Join-Path $AppRoot "scripts\backup-pg-daily.ps1" }
+  if (Test-Path $bak) {
+    Write-Host "Регистрация бэкапа..."
+    try {
+      & powershell -NoProfile -ExecutionPolicy Bypass -File $bak -RegisterSchedule
+    } catch {
+      Write-Host "Бэкап не зарегистрирован: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+  }
+  if (Test-Path $cleanup) {
+    Write-Host "Регистрация очистки логов (7 дней)..."
+    try {
+      & powershell -NoProfile -ExecutionPolicy Bypass -File $cleanup -RegisterSchedule
+    } catch {
+      Write-Host "Очистка логов не зарегистрирована: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
   }
 }
 
@@ -82,4 +91,5 @@ Write-Host "  Start-ScheduledTask FloraFlow-Shop"
 Write-Host "  Start-ScheduledTask FloraFlow-Caddy"
 Write-Host "Или вручную start-local-erp.ps1 / start-local-shop.ps1 / start-caddy.ps1"
 Write-Host "Логи: $logRoot\{erp,shop,caddy,failover}\*-YYYY-MM-DD.log"
+Write-Host "Бэкапы: D:\FloraFlow-backups\YYYY-MM-DD\ (FloraFlow-Full-Daily-Backup, 03:00, 7 дней)"
 Write-Host "Важно: пользователь $User должен войти в систему после перезагрузки (или настрой автовход осторожно / службу)."

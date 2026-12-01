@@ -130,7 +130,7 @@ PostgreSQL лучше поставить **вручную** из того же `
 - `FloraFlow-Shop` — `scripts\start-local-shop.ps1` (если есть `C:\FloraFlow-Shop`)
 - `FloraFlow-Caddy` — `scripts\start-caddy.ps1`
 - `FloraFlow-Logs-Cleanup` — ежедневная очистка `logs\` старше 7 дней
-- плюс регистрация ежедневного бэкапа через `scripts\backup-pg-daily.ps1 -RegisterSchedule` (если env бэкапа готов)
+- `FloraFlow-Full-Daily-Backup` — полный бэкап в `D:\FloraFlow-backups\YYYY-MM-DD\` в **03:00**, хранение **7 дней** (Postgres dump + `C:\data` + shop + `.floraflow` configs + Caddyfile/certs + TG offset). Регистрируется через `scripts\ensure-server-ops-tasks.ps1` / START-ALL / `backup-full-daily.ps1 -RegisterSchedule`
 
 Логи процессов: `C:\FloraFlow\logs\erp|shop|caddy\*-YYYY-MM-DD.log`
 
