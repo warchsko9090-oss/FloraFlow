@@ -174,20 +174,24 @@ def _clean_amount(raw: str) -> Decimal | None:
         return None
 
 
-def parse_expense_text(text: str) -> dict | None:
-    """Разбирает сообщение. Возвращает `None`, если не удалось распознать
-    сумму (тогда считаем это не расходом).
-
-    Пример результата:
-        {'amount': Decimal('4700'),
-         'description': 'оплата трактора на погрузку',
-         'payment_type': 'cash'}
-    """
+def _detect_payment_type(text: str) -> str | None:
+    """Тип оплаты по всему тексту (безнал важнее нал)."""
     if not text:
         return None
-    first_line = text.split("\n", 1)[0].strip()
+    if _PAYMENT_CASHLESS_RE.search(text):
+        return "cashless"
+    if _PAYMENT_CASH_RE.search(text):
+        return "cash"
+    return None
 
-    m = _AMOUNT_RE.match(first_line)
+
+def _parse_expense_line(line: str, payment_type: str | None = None) -> dict | None:
+    """Одна строка «сумма + описание». payment_type можно проставить снаружи
+    (например, «Нал» на отдельной строке многострочного сообщения)."""
+    line = (line or "").strip()
+    if not line:
+        return None
+    m = _AMOUNT_RE.match(line)
     if not m:
         return None
     amount = _clean_amount(m.group("num"))
@@ -196,32 +200,73 @@ def parse_expense_text(text: str) -> dict | None:
     if m.groupdict().get("thousands"):
         amount = (amount * Decimal(1000)).quantize(Decimal("0.01"))
 
-    # Всё после суммы → хвост, из которого вытащим тип оплаты.
-    tail = first_line[m.end():]
-
-    # Убираем ведущие «-», «—», «:», пробелы.
+    tail = line[m.end():]
     tail = re.sub(r"^[\s\-\—\–\:\.]+", "", tail)
 
-    # Тип оплаты (безнал важнее нал).
-    payment_type = None
+    line_pay = None
     if _PAYMENT_CASHLESS_RE.search(tail):
-        payment_type = "cashless"
+        line_pay = "cashless"
     elif _PAYMENT_CASH_RE.search(tail):
-        payment_type = "cash"
+        line_pay = "cash"
 
-    # Описание = хвост без финального «. нал»/«. безнал» и висячих точек.
     description = _PAYMENT_TRIM_RE.sub("", tail).strip(" .,-—–:\t")
-
-    # Если описание пустое (бывает, когда сообщение — чистая «сумма. нал»),
-    # пишем плейсхолдер — админ сам уточнит при подтверждении.
     if not description:
         description = "Без назначения"
 
     return {
         "amount": amount,
         "description": description[:500],
-        "payment_type": payment_type,
+        "payment_type": line_pay or payment_type,
     }
+
+
+def parse_expense_lines(text: str) -> list[dict]:
+    """Все суммы в сообщении (по строкам). Тип оплаты ищем по всему тексту,
+    чтобы хвост «Нал» / «безнал» на отдельной строке применялся ко всем.
+
+    Пример:
+        20000р зп Бэхруз
+        15000р зп Алексей
+        Нал
+    → два расхода, оба payment_type=cash.
+    """
+    if not text:
+        return []
+    shared_pay = _detect_payment_type(text)
+    out: list[dict] = []
+    for raw_line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        parsed = _parse_expense_line(raw_line, payment_type=shared_pay)
+        if parsed is not None:
+            out.append(parsed)
+    return out
+
+
+def parse_expense_text(text: str) -> dict | None:
+    """Разбирает сообщение. Возвращает `None`, если не удалось распознать
+    сумму (тогда считаем это не расходом).
+
+    Для многострочных сообщений с несколькими суммами возвращает **первую**
+    строку (обратная совместимость). Полный список — `parse_expense_lines`.
+
+    Пример результата:
+        {'amount': Decimal('4700'),
+         'description': 'оплата трактора на погрузку',
+         'payment_type': 'cash'}
+    """
+    lines = parse_expense_lines(text)
+    return lines[0] if lines else None
+
+
+def sibling_tg_message_id(parent_message_id: int, line_index: int) -> int:
+    """Синтетический tg_message_id для 2-й+ суммы в одном TG-сообщении.
+
+    line_index: 1 для второй суммы, 2 для третьей, …
+    Уникальность в паре (tg_chat_id, tg_message_id); реакция ставится
+    на исходный (положительный) message_id.
+    """
+    mid = abs(int(parent_message_id or 0))
+    idx = max(1, int(line_index))
+    return -(mid * 100 + idx)
 
 
 # ---------------------------------------------------------------------------
@@ -679,6 +724,219 @@ def _sender_label(msg: dict) -> str:
     return first or (f"@{username}" if username else "unknown")
 
 
+def _apply_parsed_to_new_row(
+    *,
+    row: ChatExpenseMessage,
+    parsed: dict,
+    react_chat_id: str,
+    react_message_id: int,
+    sender: str,
+    commit: bool = True,
+) -> dict:
+    """Проводит одну уже созданную ChatExpenseMessage через payroll/dup/invoice/pending.
+
+    react_* — реальный TG message_id (для реакции), даже если row.tg_message_id
+    синтетический (sibling-строка многострочного сообщения).
+    """
+    amount = parsed["amount"]
+    description = parsed["description"]
+    payment_type = parsed.get("payment_type")
+    row.parsed_amount = amount
+    row.parsed_description = description
+    row.parsed_payment_type = payment_type
+    ref_day = (row.tg_date.date() if row.tg_date else msk_today())
+
+    payroll = find_payroll_cover(
+        amount, description or (row.raw_text or ""), ref_day, payment_type,
+    )
+    desc_for_payroll = description or (row.raw_text or "")
+    if is_pure_payroll_chat_text(desc_for_payroll):
+        if payroll:
+            row.status = "matched"
+            row.expense_id = payroll["expense"].id if payroll.get("expense") else None
+            db.session.add(row)
+            if commit:
+                db.session.commit()
+                _safe_react(react_chat_id, react_message_id, None)
+            return {
+                "ok": True,
+                "status": "payroll_matched",
+                "chat_expense_id": row.id,
+            }
+        row.status = "pending"
+        suggested_id, source = classify_budget_item(description)
+        row.suggested_budget_item_id = suggested_id
+        task = _create_task_for_chat_expense(row, source=source or "payroll")
+        db.session.add(row)
+        db.session.flush()
+        if task is not None:
+            task.title = f"ЗП/аванс из ТГ: {amount:.0f} ₽"
+            task.action_payload = json.dumps({
+                "chat_expense_id": row.id,
+                "url": f"/expenses/chat/{row.id}",
+                "amount": str(amount),
+                "description": description,
+                "payment_type": payment_type,
+                "suggested_budget_item_id": suggested_id,
+                "classifier_source": "payroll",
+                "tg_chat_id": react_chat_id,
+                "tg_message_id": react_message_id,
+                "sender": sender,
+            }, ensure_ascii=False)
+            db.session.add(task)
+            db.session.flush()
+            row.task_id = task.id
+        if commit:
+            db.session.commit()
+        return {
+            "ok": True,
+            "status": "pending",
+            "chat_expense_id": row.id,
+            "payroll_uncovered": True,
+        }
+
+    dup = find_duplicate_expense(amount, description, ref_day)
+    if dup is not None:
+        row.status = "matched"
+        row.expense_id = dup.id
+        db.session.add(row)
+        if commit:
+            db.session.commit()
+            _safe_react(react_chat_id, react_message_id, None)
+        return {"ok": True, "status": "matched", "expense_id": dup.id}
+
+    inv_hit = find_matching_invoice(amount, description)
+    if inv_hit is not None:
+        row.status = "invoice_match"
+        row.matched_invoice_id = inv_hit.id
+        if inv_hit.budget_item_id:
+            row.suggested_budget_item_id = inv_hit.budget_item_id
+        task = _create_task_for_chat_expense(row, source="invoice")
+        db.session.add(row)
+        db.session.flush()
+        if task is not None:
+            task.action_payload = json.dumps({
+                "chat_expense_id": row.id,
+                "invoice_id": inv_hit.id,
+                "url": f"/expenses/chat/{row.id}",
+                "amount": str(amount),
+                "description": description,
+                "payment_type": payment_type,
+                "suggested_budget_item_id": row.suggested_budget_item_id,
+                "classifier_source": "invoice",
+                "tg_chat_id": react_chat_id,
+                "tg_message_id": react_message_id,
+                "sender": sender,
+            }, ensure_ascii=False)
+            db.session.add(task)
+            db.session.flush()
+            row.task_id = task.id
+        if commit:
+            db.session.commit()
+        return {
+            "ok": True, "status": "invoice_match",
+            "chat_expense_id": row.id,
+            "invoice_id": inv_hit.id,
+        }
+
+    suggested_id, source = classify_budget_item(description)
+    row.suggested_budget_item_id = suggested_id
+    task = _create_task_for_chat_expense(row, source=source)
+    db.session.add(row)
+    db.session.flush()
+    if task is not None:
+        task.action_payload = json.dumps({
+            "chat_expense_id": row.id,
+            "url": f"/expenses/chat/{row.id}",
+            "amount": str(amount),
+            "description": description,
+            "payment_type": payment_type,
+            "suggested_budget_item_id": suggested_id,
+            "classifier_source": source,
+            "tg_chat_id": react_chat_id,
+            "tg_message_id": react_message_id,
+            "sender": sender,
+        }, ensure_ascii=False)
+        db.session.add(task)
+        db.session.flush()
+        row.task_id = task.id
+    if commit:
+        db.session.commit()
+    return {
+        "ok": True, "status": "pending",
+        "chat_expense_id": row.id,
+        "suggested_budget_item_id": suggested_id,
+        "classifier_source": source,
+    }
+
+
+def ensure_multiline_siblings(parent: ChatExpenseMessage) -> list[dict]:
+    """Если в raw_text несколько сумм, а sibling-строк ещё нет — создать их
+    тем же payroll/pending путём. Возвращает список результатов по новым рядам.
+    """
+    if parent is None or not (parent.raw_text or "").strip():
+        return []
+    lines = parse_expense_lines(parent.raw_text)
+    if len(lines) <= 1:
+        # Даже одна строка: подтянуть payment_type с хвоста «Нал» в полном тексте.
+        if lines and parent.parsed_payment_type is None and lines[0].get("payment_type"):
+            parent.parsed_payment_type = lines[0]["payment_type"]
+            db.session.commit()
+        return []
+
+    # Подтянуть payment_type у родителя, если раньше потеряли хвост «Нал».
+    shared_pay = lines[0].get("payment_type")
+    if shared_pay and parent.parsed_payment_type != shared_pay:
+        parent.parsed_payment_type = shared_pay
+
+    react_mid = abs(int(parent.tg_message_id or 0))
+    # Если родитель сам sibling — не разворачиваем дальше.
+    if int(parent.tg_message_id or 0) < 0:
+        return []
+
+    created: list[dict] = []
+    for i, parsed in enumerate(lines[1:], start=1):
+        sib_mid = sibling_tg_message_id(react_mid, i)
+        exists = ChatExpenseMessage.query.filter_by(
+            tg_chat_id=parent.tg_chat_id, tg_message_id=sib_mid,
+        ).first()
+        if exists is not None:
+            continue
+        # Уже есть такой же amount+desc среди sibling/parent — не плодим дубль карточки.
+        already = ChatExpenseMessage.query.filter(
+            ChatExpenseMessage.tg_chat_id == parent.tg_chat_id,
+            ChatExpenseMessage.parsed_amount == parsed["amount"],
+            ChatExpenseMessage.parsed_description == parsed["description"],
+            ChatExpenseMessage.id != parent.id,
+            ChatExpenseMessage.status.notin_(["rejected"]),
+        ).first()
+        if already is not None:
+            continue
+        row = ChatExpenseMessage(
+            tg_chat_id=parent.tg_chat_id,
+            tg_message_id=sib_mid,
+            tg_date=parent.tg_date,
+            raw_text=(parent.raw_text or "")[:4000],
+            sender_name=parent.sender_name,
+            status="pending",
+        )
+        res = _apply_parsed_to_new_row(
+            row=row,
+            parsed=parsed,
+            react_chat_id=parent.tg_chat_id,
+            react_message_id=react_mid,
+            sender=parent.sender_name or "",
+            commit=True,
+        )
+        created.append(res)
+    if shared_pay and parent.parsed_payment_type == shared_pay:
+        try:
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+    return created
+
+
 def ingest_message(msg: dict) -> dict:
     """Обрабатывает одно сообщение из чата расходов. Возвращает dict с
     результатом (для логов/тестов). Никогда не кидает — при ошибке пишет
@@ -686,6 +944,10 @@ def ingest_message(msg: dict) -> dict:
 
     Аргумент `msg` — то, что Telegram кладёт в ключ `message` (или
     `edited_message` / `channel_post`) в update-пейлоаде.
+
+    Многострочные сообщения с несколькими суммами → несколько
+    ChatExpenseMessage (первая — реальный message_id, остальные —
+    синтетические sibling_tg_message_id).
     """
     try:
         text = (msg.get("text") or msg.get("caption") or "").strip()
@@ -699,12 +961,19 @@ def ingest_message(msg: dict) -> dict:
         if sender.get("is_bot"):
             return {"ok": True, "status": "bot_skip"}
 
-        # Идемпотентность: если это сообщение уже видели — ничего не делаем.
+        # Идемпотентность: сообщение уже видели — добираем недостающие строки.
         existing = ChatExpenseMessage.query.filter_by(
             tg_chat_id=tg_chat_id, tg_message_id=tg_message_id,
         ).first()
         if existing is not None:
-            return {"ok": True, "status": existing.status, "chat_expense_id": existing.id}
+            siblings = ensure_multiline_siblings(existing)
+            return {
+                "ok": True,
+                "status": existing.status,
+                "chat_expense_id": existing.id,
+                "siblings_added": len(siblings),
+                "siblings": siblings,
+            }
 
         from app.bank_slip import extract_telegram_media, ingest_expenses_chat_media
         media = extract_telegram_media(msg)
@@ -716,158 +985,52 @@ def ingest_message(msg: dict) -> dict:
         if not text:
             return {"ok": False, "error": "empty"}
 
-        parsed = parse_expense_text(text)
+        parsed_lines = parse_expense_lines(text)
         msg_dt = _tg_date_to_dt(msg.get("date")) or msk_now()
         sender = _sender_label(msg)
 
-        row = ChatExpenseMessage(
-            tg_chat_id=tg_chat_id,
-            tg_message_id=tg_message_id,
-            tg_date=msg_dt,
-            raw_text=text[:4000],
-            sender_name=sender,
-            status="pending",
-        )
-
-        if parsed is None:
-            # Не смогли распознать сумму — не расход. Сохраняем запись,
-            # чтобы не пытаться обрабатывать снова, но задач не создаём.
-            row.status = "unparseable"
+        if not parsed_lines:
+            row = ChatExpenseMessage(
+                tg_chat_id=tg_chat_id,
+                tg_message_id=tg_message_id,
+                tg_date=msg_dt,
+                raw_text=text[:4000],
+                sender_name=sender,
+                status="unparseable",
+            )
             db.session.add(row)
             db.session.commit()
             return {"ok": True, "status": "unparseable"}
 
-        row.parsed_amount = parsed["amount"]
-        row.parsed_description = parsed["description"]
-        row.parsed_payment_type = parsed["payment_type"]
+        results = []
+        for idx, parsed in enumerate(parsed_lines):
+            mid = tg_message_id if idx == 0 else sibling_tg_message_id(tg_message_id, idx)
+            row = ChatExpenseMessage(
+                tg_chat_id=tg_chat_id,
+                tg_message_id=mid,
+                tg_date=msg_dt,
+                raw_text=text[:4000],
+                sender_name=sender,
+                status="pending",
+            )
+            res = _apply_parsed_to_new_row(
+                row=row,
+                parsed=parsed,
+                react_chat_id=tg_chat_id,
+                react_message_id=tg_message_id,
+                sender=sender,
+                commit=True,
+            )
+            results.append(res)
 
-        payroll = find_payroll_cover(
-            parsed["amount"],
-            parsed["description"] or text,
-            msg_dt.date(),
-            parsed["payment_type"],
-        )
-        desc_for_payroll = parsed["description"] or text
-        if is_pure_payroll_chat_text(desc_for_payroll):
-            if payroll:
-                row.status = "matched"
-                row.expense_id = payroll["expense"].id if payroll.get("expense") else None
-                db.session.add(row)
-                db.session.commit()
-                _safe_react(tg_chat_id, tg_message_id, None)
-                return {
-                    "ok": True,
-                    "status": "payroll_matched",
-                    "chat_expense_id": row.id,
-                }
-            # ЗП в чате есть, в ERP покрытия нет — на дашборд, иначе сумма теряется.
-            row.status = "pending"
-            suggested_id, source = classify_budget_item(parsed["description"])
-            row.suggested_budget_item_id = suggested_id
-            task = _create_task_for_chat_expense(row, source=source or "payroll")
-            db.session.add(row)
-            db.session.flush()
-            if task is not None:
-                task.title = f"ЗП/аванс из ТГ: {parsed['amount']:.0f} ₽"
-                task.action_payload = json.dumps({
-                    "chat_expense_id": row.id,
-                    "url": f"/expenses/chat/{row.id}",
-                    "amount": str(parsed["amount"]),
-                    "description": parsed["description"],
-                    "payment_type": parsed["payment_type"],
-                    "suggested_budget_item_id": suggested_id,
-                    "classifier_source": "payroll",
-                    "tg_chat_id": tg_chat_id,
-                    "tg_message_id": tg_message_id,
-                    "sender": sender,
-                }, ensure_ascii=False)
-                db.session.add(task)
-                db.session.flush()
-                row.task_id = task.id
-            db.session.commit()
-            return {
-                "ok": True,
-                "status": "pending",
-                "chat_expense_id": row.id,
-                "payroll_uncovered": True,
+        primary = results[0] if results else {"ok": True, "status": "empty"}
+        if len(results) > 1:
+            primary = {
+                **primary,
+                "lines": len(results),
+                "all": results,
             }
-
-        # 1) Уже есть такой расход в БД — ставим реакцию и закрываем.
-        dup = find_duplicate_expense(
-            parsed["amount"], parsed["description"], msg_dt.date()
-        )
-        if dup is not None:
-            row.status = "matched"
-            row.expense_id = dup.id
-            db.session.add(row)
-            db.session.commit()
-            _safe_react(tg_chat_id, tg_message_id, None)
-            return {"ok": True, "status": "matched", "expense_id": dup.id}
-
-        # 1.5) Похоже на неоплаченный счёт — не создаём обычный расход сразу.
-        inv_hit = find_matching_invoice(parsed["amount"], parsed["description"])
-        if inv_hit is not None:
-            row.status = "invoice_match"
-            row.matched_invoice_id = inv_hit.id
-            if inv_hit.budget_item_id:
-                row.suggested_budget_item_id = inv_hit.budget_item_id
-            task = _create_task_for_chat_expense(row, source="invoice")
-            db.session.add(row)
-            db.session.flush()
-            if task is not None:
-                task.action_payload = json.dumps({
-                    "chat_expense_id": row.id,
-                    "invoice_id": inv_hit.id,
-                    "url": f"/expenses/chat/{row.id}",
-                    "amount": str(parsed["amount"]),
-                    "description": parsed["description"],
-                    "payment_type": parsed["payment_type"],
-                    "suggested_budget_item_id": row.suggested_budget_item_id,
-                    "classifier_source": "invoice",
-                    "tg_chat_id": tg_chat_id,
-                    "tg_message_id": tg_message_id,
-                    "sender": sender,
-                }, ensure_ascii=False)
-                db.session.add(task)
-                db.session.flush()
-                row.task_id = task.id
-            db.session.commit()
-            return {
-                "ok": True, "status": "invoice_match",
-                "chat_expense_id": row.id,
-                "invoice_id": inv_hit.id,
-            }
-
-        # 2) Нет дубля — подсказываем статью бюджета и создаём TgTask.
-        suggested_id, source = classify_budget_item(parsed["description"])
-        row.suggested_budget_item_id = suggested_id
-
-        task = _create_task_for_chat_expense(row, source=source)
-        db.session.add(row)
-        db.session.flush()  # чтобы row.id появился
-        if task is not None:
-            task.action_payload = json.dumps({
-                "chat_expense_id": row.id,
-                "url": f"/expenses/chat/{row.id}",
-                "amount": str(parsed["amount"]),
-                "description": parsed["description"],
-                "payment_type": parsed["payment_type"],
-                "suggested_budget_item_id": suggested_id,
-                "classifier_source": source,
-                "tg_chat_id": tg_chat_id,
-                "tg_message_id": tg_message_id,
-                "sender": sender,
-            }, ensure_ascii=False)
-            db.session.add(task)
-            db.session.flush()
-            row.task_id = task.id
-        db.session.commit()
-        return {
-            "ok": True, "status": "pending",
-            "chat_expense_id": row.id,
-            "suggested_budget_item_id": suggested_id,
-            "classifier_source": source,
-        }
+        return primary
     except Exception as exc:
         db.session.rollback()
         try:
@@ -1658,6 +1821,7 @@ def heal_missed_chat_expenses(days: int = 21) -> dict:
         'mixed_reopened': 0,
         'payroll_opened': 0,
         'ghost_receipts_rejected': 0,
+        'multiline_siblings': 0,
         'swept_tasks_closed': int(sweep_stats.get('tasks_closed') or 0),
         'swept_msgs_matched': int(sweep_stats.get('msgs_matched') or 0),
         'swept_msgs_rejected': int(sweep_stats.get('msgs_rejected') or 0),
@@ -1670,9 +1834,20 @@ def heal_missed_chat_expenses(days: int = 21) -> dict:
     )
     for row in rows:
         raw = row.raw_text or ''
+        # 0) многострочные суммы → sibling-карточки (идемпотентно)
+        if int(row.tg_message_id or 0) > 0 and raw.count('\n') >= 1:
+            try:
+                created = ensure_multiline_siblings(row)
+                stats['multiline_siblings'] += len(created)
+            except Exception:
+                db.session.rollback()
+                try:
+                    current_app.logger.exception('ensure_multiline_siblings failed')
+                except Exception:
+                    pass
         # 1) unparseable с т/тр → переразбор
         if (row.status or '') == 'unparseable':
-            parsed = parse_expense_text(raw.split('\n', 1)[0] if raw else '')
+            parsed = parse_expense_text(raw)
             if not parsed:
                 continue
             row.parsed_amount = parsed['amount']
@@ -1692,7 +1867,7 @@ def heal_missed_chat_expenses(days: int = 21) -> dict:
                         'payment_type': parsed['payment_type'],
                         'classifier_source': 'heal',
                         'tg_chat_id': row.tg_chat_id,
-                        'tg_message_id': row.tg_message_id,
+                        'tg_message_id': abs(int(row.tg_message_id or 0)),
                         'sender': row.sender_name,
                     }, ensure_ascii=False)
                     row.task_id = task.id
