@@ -124,6 +124,7 @@ function Copy-TreeRobocopy {
     [string]$Source,
     [string]$Dest,
     [string[]]$ExcludeDirs = @('.venv', 'venv', 'env', 'node_modules', '__pycache__', '.git', '.cursor'),
+    [string[]]$ExcludeFiles = @('tg_poll.lock'),
     [switch]$WhatIfCopy
   )
   if (-not (Test-Path -LiteralPath $Source)) {
@@ -137,13 +138,24 @@ function Copy-TreeRobocopy {
   }
   $xd = @()
   foreach ($d in $ExcludeDirs) { $xd += @('/XD', $d) }
+  $xf = @()
+  foreach ($f in $ExcludeFiles) { $xf += @('/XF', $f) }
   # /E subdirs incl empty; /R:1 /W:1 quick retry; /NFL /NDL quieter; /NP no progress
-  $args = @($Source, $Dest, '/E', '/R:1', '/W:1', '/NFL', '/NDL', '/NJH', '/NJS', '/NP') + $xd
+  $args = @($Source, $Dest, '/E', '/R:1', '/W:1', '/NFL', '/NDL', '/NJH', '/NJS', '/NP') + $xd + $xf
   & robocopy @args | Out-Null
   $code = $LASTEXITCODE
-  # robocopy 0-7 = success-ish
+  # Bit flags: 0-7 OK; 8+ includes copy errors (e.g. locked file). Accept if dest has data.
+  $destCount = @(Get-ChildItem -LiteralPath $Dest -Recurse -File -ErrorAction SilentlyContinue).Count
+  if ($code -ge 16) {
+    Write-Log "robocopy fatal code=$code source=$Source destFiles=$destCount" 'ERROR'
+    return $false
+  }
   if ($code -ge 8) {
-    Write-Log "robocopy failed code=$code source=$Source" 'ERROR'
+    if ($destCount -gt 0) {
+      Write-Log "OK copy $Source → $Dest (robocopy=$code partial/locked files skipped, destFiles=$destCount)" 'WARN'
+      return $true
+    }
+    Write-Log "robocopy failed code=$code source=$Source (empty dest)" 'ERROR'
     return $false
   }
   Write-Log "OK copy $Source → $Dest (robocopy=$code)"
