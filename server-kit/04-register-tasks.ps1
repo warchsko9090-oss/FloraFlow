@@ -57,7 +57,7 @@ if ((Test-Path $shop) -and (Test-Path (Join-Path $ShopRoot "wsgi.py"))) {
 # Полный дневной бэкап + очистка логов (идемпотентно; также из START-ALL)
 $ensure = Join-Path $AppRoot "scripts\ensure-server-ops-tasks.ps1"
 if (Test-Path $ensure) {
-  Write-Host "Регистрация логов + полного бэкапа (D:\FloraFlow-backups, 03:00, 7 дней)..."
+  Write-Host "Регистрация логов + полного бэкапа + TG-SOCKS watchdog..."
   try {
     & powershell -NoProfile -ExecutionPolicy Bypass -File $ensure
   } catch {
@@ -90,6 +90,7 @@ Write-Host "  Start-ScheduledTask FloraFlow-ERP"
 Write-Host "  Start-ScheduledTask FloraFlow-Shop"
 Write-Host "  Start-ScheduledTask FloraFlow-Caddy"
 Write-Host "Или вручную start-local-erp.ps1 / start-local-shop.ps1 / start-caddy.ps1"
-Write-Host "Логи: $logRoot\{erp,shop,caddy,failover}\*-YYYY-MM-DD.log"
+Write-Host "Логи: $logRoot\{erp,shop,caddy,failover,tg-socks}\*-YYYY-MM-DD.log"
 Write-Host "Бэкапы: D:\FloraFlow-backups\YYYY-MM-DD\ (FloraFlow-Full-Daily-Backup, 03:00, 7 дней)"
+Write-Host "TG SOCKS: FloraFlow-TG-Socks-Watchdog (каждые 30 мин, getMe + rotate)"
 Write-Host "Важно: пользователь $User должен войти в систему после перезагрузки (или настрой автовход осторожно / службу)."

@@ -9,6 +9,7 @@ Process + access logs for post-outage debugging. **Keep 7 days.**
 | `caddy/caddy-YYYY-MM-DD.log` | Caddy process stdout/stderr |
 | `caddy/access-*.log` | Caddy access/server logs (native roll ~7d) |
 | `failover/watch-YYYY-MM-DD.log` | Failover watch task output |
+| `tg-socks/tg-socks-YYYY-MM-DD.log` | TG VLESS/SOCKS watchdog (getMe + node rotate) |
 
 Override root with env `FLORAFLOW_LOG_DIR`. Retention: `FLORAFLOW_LOG_KEEP_DAYS` (default 7) + task `FloraFlow-Logs-Cleanup`.
 

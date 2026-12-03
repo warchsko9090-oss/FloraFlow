@@ -1,8 +1,9 @@
 ﻿#Requires -Version 5.1
 <#
   FloraFlow — start production stack via scheduled tasks (same as desktop START-ALL).
-  Ensures log dirs + Logs-Cleanup + Full-Daily-Backup tasks are registered, then
-  delegates to tools\desktop-controls\FloraFlow-START-ALL.ps1 when present.
+  Ensures log dirs + Logs-Cleanup + Full-Daily-Backup + TG-Socks-Watchdog tasks
+  are registered, then delegates to tools\desktop-controls\FloraFlow-START-ALL.ps1
+  when present.
 #>
 param(
   [switch]$SkipEnsureOpsTasks
