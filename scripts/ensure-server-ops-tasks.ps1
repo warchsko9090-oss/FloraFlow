@@ -2,7 +2,8 @@
 <#
 .SYNOPSIS
   Idempotent: ensure log dirs + FloraFlow-Logs-Cleanup + FloraFlow-Full-Daily-Backup
-  are registered. Safe to call from START-ALL after every power-cycle / cold start.
+  + FloraFlow-TG-Socks-Watchdog are registered. Safe to call from START-ALL after
+  every power-cycle / cold start.
 
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File C:\FloraFlow\scripts\ensure-server-ops-tasks.ps1
@@ -13,7 +14,8 @@ param(
   [string]$BackupRoot = 'D:\FloraFlow-backups',
   [string]$BackupScheduleTime = '03:00',
   [switch]$SkipBackupRegister,
-  [switch]$SkipLogCleanupRegister
+  [switch]$SkipLogCleanupRegister,
+  [switch]$SkipTgSocksWatchdogRegister
 )
 
 $ErrorActionPreference = 'Continue'
@@ -35,12 +37,12 @@ if (Test-Path -LiteralPath $serverLog) {
 
 try {
   New-Item -ItemType Directory -Force -Path $LogRoot | Out-Null
-  foreach ($sub in @('erp', 'shop', 'caddy', 'failover')) {
+  foreach ($sub in @('erp', 'shop', 'caddy', 'failover', 'tg-socks')) {
     New-Item -ItemType Directory -Force -Path (Join-Path $LogRoot $sub) | Out-Null
   }
   [Environment]::SetEnvironmentVariable('FLORAFLOW_LOG_DIR', $LogRoot, 'User')
   $env:FLORAFLOW_LOG_DIR = $LogRoot
-  Write-Ok "Log dirs → $LogRoot\{erp,shop,caddy,failover}"
+  Write-Ok "Log dirs → $LogRoot\{erp,shop,caddy,failover,tg-socks}"
 } catch {
   Write-Warn "Log dirs: $($_.Exception.Message)"
 }
@@ -87,8 +89,27 @@ if (-not $SkipBackupRegister) {
   }
 }
 
+if (-not $SkipTgSocksWatchdogRegister) {
+  $wd = Join-Path $PSScriptRoot 'tg-socks-watchdog.ps1'
+  if (Test-Path -LiteralPath $wd) {
+    try {
+      & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $wd -RegisterSchedule
+      Write-Ok 'FloraFlow-TG-Socks-Watchdog registered/refreshed (every 30 min)'
+    } catch {
+      Write-Warn "TG-Socks-Watchdog register: $($_.Exception.Message)"
+    }
+  } else {
+    Write-Warn "Missing $wd"
+  }
+}
+
 # Show task presence (no secrets)
-foreach ($name in @('FloraFlow-Logs-Cleanup', 'FloraFlow-Full-Daily-Backup', 'FloraFlow-TG-SocksEgress')) {
+foreach ($name in @(
+    'FloraFlow-Logs-Cleanup',
+    'FloraFlow-Full-Daily-Backup',
+    'FloraFlow-TG-SocksEgress',
+    'FloraFlow-TG-Socks-Watchdog'
+  )) {
   $t = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
   if ($t) {
     Write-Ok ("Task {0} = {1}" -f $name, $t.State)

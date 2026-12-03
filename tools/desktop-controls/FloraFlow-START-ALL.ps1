@@ -41,7 +41,7 @@ Write-Host '=== FloraFlow ВКЛЮЧИТЬ ===' -ForegroundColor Cyan
 Write-Host ("Время: {0}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
 Write-Host ''
 
-# 0) After power-loss: re-ensure log dirs + Logs-Cleanup + Full-Daily-Backup schtasks
+# 0) After power-loss: re-ensure log dirs + Logs-Cleanup + Full-Daily-Backup + TG-Socks-Watchdog schtasks
 $ensure = Join-Path $AppRoot 'scripts\ensure-server-ops-tasks.ps1'
 if (Test-Path -LiteralPath $ensure) {
   try {
