@@ -3313,7 +3313,9 @@ def build_reconciliation_detail_rows(c_id, f_start, f_end):
       {
         'order_id', 'pp', 'client', 'invoice',
         'lines': [{name, size, field, qty, price, sum, ship_date}, ...],
-        'payments': [{date, number, amount}, ...],
+        'payments': [{date, number, amount, payment_type}, ...],
+        'expenses': [{date, amount, description, budget_item,
+                      invoice_id, invoice_name, invoice_amount, invoice_due}, ...],
       }
     """
     client = Client.query.get(c_id)
@@ -3342,6 +3344,23 @@ def build_reconciliation_detail_rows(c_id, f_start, f_end):
     payments_by_order = {}
     for p in all_client_payments:
         payments_by_order.setdefault(p.order_id, []).append(p)
+
+    # Расходы, закрывающие заказ через взаимозачёт / привязку к счёту поставщика
+    client_order_ids = [
+        r[0] for r in db.session.query(Order.id).filter(
+            Order.client_id == c_id,
+            Order.status != 'canceled',
+            Order.is_deleted == False,
+        ).all()
+    ]
+    expenses_by_order = {}
+    if client_order_ids:
+        for e in (
+            Expense.query.filter(Expense.barter_order_id.in_(client_order_ids))
+            .order_by(Expense.date.asc(), Expense.id.asc())
+            .all()
+        ):
+            expenses_by_order.setdefault(e.barter_order_id, []).append(e)
 
     def _invoice_label(order):
         if not order:
@@ -3373,6 +3392,22 @@ def build_reconciliation_detail_rows(c_id, f_start, f_end):
             return comment[:40]
         return payment.id
 
+    def _expense_rows(order_id):
+        rows = []
+        for e in (expenses_by_order.get(order_id) or []):
+            inv = e.invoice
+            rows.append({
+                'date': e.date.strftime('%d.%m.%Y') if e.date else '',
+                'amount': float(Decimal(str(e.amount or 0))),
+                'description': (e.description or '').strip(),
+                'budget_item': e.item.name if e.item else '',
+                'invoice_id': e.invoice_id,
+                'invoice_name': (inv.original_name if inv else '') or '',
+                'invoice_amount': float(Decimal(str(inv.amount or 0))) if inv else None,
+                'invoice_due': inv.due_date.strftime('%d.%m.%Y') if inv and inv.due_date else '',
+            })
+        return rows
+
     groups_map = {}
     group_order = []
 
@@ -3391,9 +3426,11 @@ def build_reconciliation_detail_rows(c_id, f_start, f_end):
                         'date': p.date.strftime('%d.%m.%Y') if p.date else '',
                         'number': _payment_number(p),
                         'amount': float(Decimal(str(p.amount or 0))),
+                        'payment_type': p.payment_type or 'cashless',
                     }
                     for p in (payments_by_order.get(order.id) or [])
                 ],
+                'expenses': _expense_rows(order.id),
             }
             group_order.append(order.id)
         return groups_map[order.id]
@@ -3438,10 +3475,12 @@ def build_reconciliation_detail_rows(c_id, f_start, f_end):
                 'ship_date': ship_date,
             })
 
-    # Оплаты периода по заказам без отгрузки в выборке
-    for order_id, pays in payments_by_order.items():
+    # Оплаты / расходы периода по заказам без отгрузки в выборке
+    candidate_ids = set(payments_by_order.keys()) | set(expenses_by_order.keys())
+    for order_id in candidate_ids:
         if order_id in groups_map:
             continue
+        pays = payments_by_order.get(order_id) or []
         in_period = []
         for p in pays:
             if not p.date:
@@ -3452,29 +3491,49 @@ def build_reconciliation_detail_rows(c_id, f_start, f_end):
             if f_end and d > f_end:
                 continue
             in_period.append(p)
-        if not in_period:
+        exps = expenses_by_order.get(order_id) or []
+        exps_in_period = []
+        for e in exps:
+            if not e.date:
+                continue
+            d = e.date.isoformat() if hasattr(e.date, 'isoformat') else str(e.date)
+            if f_start and d < f_start:
+                continue
+            if f_end and d > f_end:
+                continue
+            exps_in_period.append(e)
+        if not in_period and not exps_in_period:
             continue
         order = Order.query.get(order_id)
         group = _ensure_group(order)
         if not group:
             continue
-        group['payments'] = [
-            {
-                'date': p.date.strftime('%d.%m.%Y') if p.date else '',
-                'number': _payment_number(p),
-                'amount': float(Decimal(str(p.amount or 0))),
-            }
-            for p in in_period
-        ]
-        group['lines'] = [{
-            'name': 'Оплаты без отгрузки',
-            'size': '',
-            'field': '',
-            'qty': 0,
-            'price': 0,
-            'sum': 0,
-            'ship_date': '',
-        }]
+        if in_period:
+            group['payments'] = [
+                {
+                    'date': p.date.strftime('%d.%m.%Y') if p.date else '',
+                    'number': _payment_number(p),
+                    'amount': float(Decimal(str(p.amount or 0))),
+                    'payment_type': p.payment_type or 'cashless',
+                }
+                for p in in_period
+            ]
+        if exps_in_period:
+            group['expenses'] = [
+                {
+                    'date': e.date.strftime('%d.%m.%Y') if e.date else '',
+                    'amount': float(Decimal(str(e.amount or 0))),
+                    'description': (e.description or '').strip(),
+                    'budget_item': e.item.name if e.item else '',
+                    'invoice_id': e.invoice_id,
+                    'invoice_name': (e.invoice.original_name if e.invoice else '') or '',
+                    'invoice_amount': float(Decimal(str(e.invoice.amount or 0))) if e.invoice else None,
+                    'invoice_due': e.invoice.due_date.strftime('%d.%m.%Y') if e.invoice and e.invoice.due_date else '',
+                }
+                for e in exps_in_period
+            ]
+        # Без фейковой строки «Оплаты без отгрузки» на листе расшифровки —
+        # такие заказы остаются только на листе оплат/расходов.
 
     return [groups_map[oid] for oid in group_order]
 
@@ -3866,12 +3925,243 @@ def reports_reconciliation_export():
     return send_file(buf, download_name=filename, as_attachment=True)
 
 
+def _write_detail_excel_two_sheets(wb, client_name, f_start, f_end, groups, *, title_prefix):
+    """Два листа: расшифровка заказов и отдельно оплаты+расходы по счетам."""
+    bold_font = Font(bold=True)
+    header_fill = PatternFill(start_color="D9EAD3", end_color="D9EAD3", fill_type="solid")
+    total_fill = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
+    pay_fill = PatternFill(start_color="E8F5E9", end_color="E8F5E9", fill_type="solid")
+    exp_fill = PatternFill(start_color="FFF3CD", end_color="FFF3CD", fill_type="solid")
+    grand_fill = PatternFill(start_color="CFE2F3", end_color="CFE2F3", fill_type="solid")
+    border_style = Border(
+        left=Side(style='thin'), right=Side(style='thin'),
+        top=Side(style='thin'), bottom=Side(style='thin'),
+    )
+    align_center = Alignment(horizontal='center', vertical='center', wrap_text=True)
+    align_right = Alignment(horizontal='right', vertical='center')
+    align_left = Alignment(horizontal='left', vertical='center')
+
+    period_str = (
+        f"Период: {datetime.strptime(f_start, '%Y-%m-%d').strftime('%d.%m.%Y') if f_start else '...'} — "
+        f"{datetime.strptime(f_end, '%Y-%m-%d').strftime('%d.%m.%Y') if f_end else '...'}"
+    )
+
+    # --- Лист 1: расшифровка по заказам ---
+    ws = wb.active
+    ws.title = "Расшифровка заказов"
+
+    order_headers = [
+        "п/п", "Наименование", "Размер", "Поле", "Кол-во, шт", "Цена, руб",
+        "Стоимость, руб", "Клиент", "Счет", "Дата отгрузки",
+    ]
+    ws.merge_cells('A1:J1')
+    ws['A1'] = f"{title_prefix} / расшифровка заказов — {client_name}"
+    ws['A1'].font = Font(size=14, bold=True, color="2E7D32")
+    ws['A1'].alignment = Alignment(horizontal='center', vertical='center')
+    ws.merge_cells('A2:J2')
+    ws['A2'] = period_str
+    ws['A2'].alignment = Alignment(horizontal='center')
+    ws.append([])
+    ws.append(order_headers)
+    for col_num, header in enumerate(order_headers, 1):
+        cell = ws.cell(row=4, column=col_num)
+        cell.font = bold_font
+        cell.fill = header_fill
+        cell.border = border_style
+        cell.alignment = align_center
+
+    def _write_order_row(values, *, fill=None, bold=False):
+        ws.append(values)
+        curr = ws.max_row
+        for i in range(1, len(order_headers) + 1):
+            cell = ws.cell(row=curr, column=i)
+            cell.border = border_style
+            if fill:
+                cell.fill = fill
+            if bold:
+                cell.font = bold_font
+            if i in (5, 6, 7):
+                cell.alignment = align_right
+                if isinstance(cell.value, (int, float)):
+                    cell.number_format = '#,##0.00' if i != 5 else '0'
+            elif i == 1:
+                cell.alignment = align_center
+            else:
+                cell.alignment = align_left
+        return curr
+
+    grand_qty = 0.0
+    grand_sum = 0.0
+    for group in groups:
+        lines = group.get('lines') or []
+        if not lines:
+            continue
+        group_qty = sum(float(l.get('qty') or 0) for l in lines)
+        group_sum = sum(float(l.get('sum') or 0) for l in lines)
+        grand_qty += group_qty
+        grand_sum += group_sum
+        for i, line in enumerate(lines):
+            _write_order_row([
+                group.get('pp') if i == 0 else None,
+                line.get('name'),
+                line.get('size'),
+                line.get('field'),
+                line.get('qty'),
+                line.get('price'),
+                line.get('sum'),
+                group.get('client') if i == 0 else None,
+                group.get('invoice') if i == 0 else None,
+                line.get('ship_date'),
+            ])
+        _write_order_row(
+            [None, None, None, 'Итого', group_qty, None, group_sum, None, None, None],
+            fill=total_fill,
+            bold=True,
+        )
+
+    if grand_qty or grand_sum:
+        _write_order_row(
+            [None, 'ВСЕГО', None, None, grand_qty, None, grand_sum, None, None, None],
+            fill=grand_fill,
+            bold=True,
+        )
+
+    for col, width in {
+        'A': 8, 'B': 32, 'C': 14, 'D': 12, 'E': 11, 'F': 12, 'G': 14, 'H': 16, 'I': 28, 'J': 14,
+    }.items():
+        ws.column_dimensions[col].width = width
+
+    # --- Лист 2: оплаты и расходы ---
+    ws2 = wb.create_sheet("Оплаты и расходы")
+    money_headers = [
+        "Заказ", "Счет клиента", "Тип", "Дата", "№ ПП / описание",
+        "Сумма", "Счет поставщика", "Сумма счета", "Срок счета", "Статья",
+    ]
+    ws2.merge_cells('A1:J1')
+    ws2['A1'] = f"{title_prefix} / оплаты и расходы — {client_name}"
+    ws2['A1'].font = Font(size=14, bold=True, color="2E7D32")
+    ws2['A1'].alignment = Alignment(horizontal='center', vertical='center')
+    ws2.merge_cells('A2:J2')
+    ws2['A2'] = period_str
+    ws2['A2'].alignment = Alignment(horizontal='center')
+    ws2.append([])
+    ws2.append(money_headers)
+    for col_num, header in enumerate(money_headers, 1):
+        cell = ws2.cell(row=4, column=col_num)
+        cell.font = bold_font
+        cell.fill = header_fill
+        cell.border = border_style
+        cell.alignment = align_center
+
+    def _write_money_row(values, *, fill=None, bold=False):
+        ws2.append(values)
+        curr = ws2.max_row
+        for i in range(1, len(money_headers) + 1):
+            cell = ws2.cell(row=curr, column=i)
+            cell.border = border_style
+            if fill:
+                cell.fill = fill
+            if bold:
+                cell.font = bold_font
+            if i in (6, 8):
+                cell.alignment = align_right
+                if isinstance(cell.value, (int, float)):
+                    cell.number_format = '#,##0.00'
+            else:
+                cell.alignment = align_left
+        return curr
+
+    grand_pay = 0.0
+    grand_exp = 0.0
+    for group in groups:
+        payments = group.get('payments') or []
+        expenses = group.get('expenses') or []
+        if not payments and not expenses:
+            continue
+        order_label = f"#{group.get('order_id')}"
+        invoice = group.get('invoice') or ''
+        first = True
+        group_pay = 0.0
+        group_exp = 0.0
+
+        for p in payments:
+            amt = float(p.get('amount') or 0)
+            group_pay += amt
+            grand_pay += amt
+            ptype = p.get('payment_type') or ''
+            type_label = 'Оплата'
+            if ptype == 'barter':
+                type_label = 'Оплата (взаимозачёт)'
+            elif ptype == 'writeoff':
+                type_label = 'Оплата (списание)'
+            _write_money_row([
+                order_label if first else None,
+                invoice if first else None,
+                type_label,
+                p.get('date') or '',
+                p.get('number') or '',
+                amt,
+                '', '', '', '',
+            ], fill=pay_fill)
+            first = False
+
+        for e in expenses:
+            amt = float(e.get('amount') or 0)
+            group_exp += amt
+            grand_exp += amt
+            inv_name = ''
+            if e.get('invoice_id'):
+                inv_name = e.get('invoice_name') or f"#{e['invoice_id']}"
+                if e.get('invoice_id') and e.get('invoice_name'):
+                    inv_name = f"#{e['invoice_id']} · {e['invoice_name']}"
+            desc = e.get('description') or ''
+            _write_money_row([
+                order_label if first else None,
+                invoice if first else None,
+                'Расход (закрытие)',
+                e.get('date') or '',
+                desc,
+                amt,
+                inv_name,
+                e.get('invoice_amount'),
+                e.get('invoice_due') or '',
+                e.get('budget_item') or '',
+            ], fill=exp_fill)
+            first = False
+
+        _write_money_row(
+            [
+                None, 'Итого по заказу', '', '', '',
+                group_pay + group_exp if (group_pay or group_exp) else None,
+                f"оплаты {group_pay:,.2f} · расходы {group_exp:,.2f}".replace(',', ' '),
+                None, None, None,
+            ],
+            fill=total_fill,
+            bold=True,
+        )
+
+    if grand_pay or grand_exp:
+        _write_money_row(
+            [
+                None, 'ВСЕГО', '', '', '',
+                grand_pay + grand_exp,
+                f"оплаты {grand_pay:,.2f} · расходы {grand_exp:,.2f}".replace(',', ' '),
+                None, None, None,
+            ],
+            fill=grand_fill,
+            bold=True,
+        )
+
+    for col, width in {
+        'A': 10, 'B': 28, 'C': 18, 'D': 12, 'E': 28, 'F': 14, 'G': 32, 'H': 14, 'I': 12, 'J': 18,
+    }.items():
+        ws2.column_dimensions[col].width = width
+
+
 @bp.route('/reports/reconciliation/export-detail')
 @login_required
 def reports_reconciliation_export_detail():
-    """Детальный Excel в формате отгрузок (как файл Камолова): группы по счёту + оплаты + Итого."""
-    from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
-
+    """Детальный Excel: лист расшифровки заказов + лист оплат и расходов по счетам."""
     cid = request.args.get('client_id')
     f_start = request.args.get('start_date')
     f_end = request.args.get('end_date')
@@ -3884,128 +4174,10 @@ def reports_reconciliation_export_detail():
     groups = build_reconciliation_detail_rows(int(cid), f_start, f_end)
 
     wb = Workbook()
-    ws = wb.active
-    ws.title = "Детальная сверка"
-
-    bold_font = Font(bold=True)
-    header_fill = PatternFill(start_color="D9EAD3", end_color="D9EAD3", fill_type="solid")
-    total_fill = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
-    border_style = Border(
-        left=Side(style='thin'), right=Side(style='thin'),
-        top=Side(style='thin'), bottom=Side(style='thin'),
+    _write_detail_excel_two_sheets(
+        wb, client_name, f_start, f_end, groups,
+        title_prefix="Детальная сверка",
     )
-    align_center = Alignment(horizontal='center', vertical='center', wrap_text=True)
-    align_right = Alignment(horizontal='right', vertical='center')
-    align_left = Alignment(horizontal='left', vertical='center')
-
-    ws.merge_cells('A1:M1')
-    ws['A1'] = f"Детальная сверка / отгрузки — {client_name}"
-    ws['A1'].font = Font(size=14, bold=True, color="2E7D32")
-    ws['A1'].alignment = Alignment(horizontal='center', vertical='center')
-
-    ws.merge_cells('A2:M2')
-    period_str = (
-        f"Период: {datetime.strptime(f_start, '%Y-%m-%d').strftime('%d.%m.%Y') if f_start else '...'} — "
-        f"{datetime.strptime(f_end, '%Y-%m-%d').strftime('%d.%m.%Y') if f_end else '...'}"
-    )
-    ws['A2'] = period_str
-    ws['A2'].alignment = Alignment(horizontal='center')
-
-    headers = [
-        "п/п", "Наименование", "Размер", "Поле", "Кол-во, шт", "Цена, руб", "Стоимость, руб",
-        "Клиент", "Счет", "Дата ПП", "№ ПП", "Оплаты", "Дата отгрузки",
-    ]
-    ws.append([])
-    ws.append(headers)
-    header_row = ws.max_row
-    for col_num, header in enumerate(headers, 1):
-        cell = ws.cell(row=header_row, column=col_num)
-        cell.font = bold_font
-        cell.fill = header_fill
-        cell.border = border_style
-        cell.alignment = align_center
-
-    def _write_row(values, *, fill=None, bold=False):
-        ws.append(values)
-        curr = ws.max_row
-        for i in range(1, len(headers) + 1):
-            cell = ws.cell(row=curr, column=i)
-            cell.border = border_style
-            if fill:
-                cell.fill = fill
-            if bold:
-                cell.font = bold_font
-            if i in (5, 6, 7, 12):
-                cell.alignment = align_right
-                if isinstance(cell.value, (int, float)):
-                    cell.number_format = '#,##0.00' if i != 5 else '0'
-            elif i == 1:
-                cell.alignment = align_center
-            else:
-                cell.alignment = align_left
-        return curr
-
-    grand_qty = 0.0
-    grand_sum = 0.0
-    grand_pay = 0.0
-
-    for group in groups:
-        lines = group.get('lines') or []
-        payments = group.get('payments') or []
-        n_rows = max(len(lines), len(payments), 1)
-
-        group_qty = sum(float(l.get('qty') or 0) for l in lines)
-        group_sum = sum(float(l.get('sum') or 0) for l in lines)
-        group_pay = sum(float(p.get('amount') or 0) for p in payments)
-        grand_qty += group_qty
-        grand_sum += group_sum
-        grand_pay += group_pay
-
-        for i in range(n_rows):
-            line = lines[i] if i < len(lines) else None
-            pay = payments[i] if i < len(payments) else None
-            values = [
-                group.get('pp') if i == 0 else None,
-                (line or {}).get('name') if line else None,
-                (line or {}).get('size') if line else None,
-                (line or {}).get('field') if line else None,
-                (line or {}).get('qty') if line else None,
-                (line or {}).get('price') if line else None,
-                (line or {}).get('sum') if line else None,
-                group.get('client') if i == 0 else None,
-                group.get('invoice') if i == 0 else None,
-                (pay or {}).get('date') if pay else None,
-                (pay or {}).get('number') if pay else None,
-                (pay or {}).get('amount') if pay else None,
-                (line or {}).get('ship_date') if line else None,
-            ]
-            _write_row(values)
-
-        _write_row(
-            [
-                None, None, None, 'Итого', group_qty, None, group_sum,
-                None, None, None, None, group_pay if group_pay else None, None,
-            ],
-            fill=total_fill,
-            bold=True,
-        )
-
-    if groups:
-        _write_row(
-            [
-                None, 'ВСЕГО', None, None, grand_qty, None, grand_sum,
-                None, None, None, None, grand_pay if grand_pay else None, None,
-            ],
-            fill=PatternFill(start_color="CFE2F3", end_color="CFE2F3", fill_type="solid"),
-            bold=True,
-        )
-
-    widths = {
-        'A': 8, 'B': 32, 'C': 14, 'D': 12, 'E': 11, 'F': 12, 'G': 14,
-        'H': 14, 'I': 28, 'J': 12, 'K': 12, 'L': 12, 'M': 14,
-    }
-    for col, width in widths.items():
-        ws.column_dimensions[col].width = width
 
     buf = io.BytesIO()
     wb.save(buf)
@@ -4020,6 +4192,383 @@ _PAYMENT_TYPE_LABELS = {
     'barter': 'Взаимозачет',
     'writeoff': 'Списание долга',
 }
+
+
+def _barter_clients():
+    """Клиенты, у которых есть незакрытые/любые заказы с флагом взаимозачёта."""
+    client_ids = (
+        db.session.query(Order.client_id)
+        .filter(
+            Order.is_barter == True,
+            Order.status != 'canceled',
+            Order.is_deleted == False,
+        )
+        .distinct()
+        .all()
+    )
+    ids = [r[0] for r in client_ids if r[0]]
+    if not ids:
+        return []
+    return Client.query.filter(Client.id.in_(ids)).order_by(Client.name).all()
+
+
+def _invoice_label_for_order(order):
+    if not order:
+        return ''
+    if order.invoice_number and order.invoice_date:
+        return f"Счет № {order.invoice_number} от {order.invoice_date.strftime('%d.%m.%Y')}"
+    if order.invoice_number:
+        return f"Счет № {order.invoice_number}"
+    return ''
+
+
+def _date_in_range(d, f_start, f_end):
+    if d is None:
+        return False
+    if hasattr(d, 'date') and not isinstance(d, date):
+        d = d.date()
+    s = d.isoformat() if hasattr(d, 'isoformat') else str(d)
+    if f_start and s < f_start:
+        return False
+    if f_end and s > f_end:
+        return False
+    return True
+
+
+def build_barter_reconciliation(c_id, f_start=None, f_end=None):
+    """Единый отчёт сверки по взаимозачёту для клиента.
+
+    По каждому бартер-заказу: позиции, отгрузки, оплаты, расходы
+    (закрытие через barter_order_id, в т.ч. по связанным счетам).
+    """
+    orders_q = Order.query.filter(
+        Order.client_id == c_id,
+        Order.is_barter == True,
+        Order.status != 'canceled',
+        Order.is_deleted == False,
+    ).order_by(Order.date.asc(), Order.id.asc())
+    all_barter = orders_q.all()
+    if not all_barter:
+        return [], {
+            'order_sum': Decimal(0),
+            'expenses_sum': Decimal(0),
+            'payments_sum': Decimal(0),
+            'covered': Decimal(0),
+            'remaining': Decimal(0),
+        }
+
+    order_ids = [o.id for o in all_barter]
+
+    # Отгрузки по этим заказам
+    ship_docs = (
+        Document.query.filter(
+            Document.order_id.in_(order_ids),
+            Document.doc_type == 'shipment',
+        )
+        .order_by(Document.date.asc())
+        .all()
+    )
+    ships_by_order = {}
+    for doc in ship_docs:
+        ships_by_order.setdefault(doc.order_id, []).append(doc)
+
+    # Оплаты по заказам
+    payments = (
+        Payment.query.filter(Payment.order_id.in_(order_ids))
+        .order_by(Payment.date.asc(), Payment.id.asc())
+        .all()
+    )
+    pays_by_order = {}
+    for p in payments:
+        pays_by_order.setdefault(p.order_id, []).append(p)
+
+    # Расходы, закрывающие взаимозачёт (и связанные счета поставщика)
+    expenses = (
+        Expense.query.filter(Expense.barter_order_id.in_(order_ids))
+        .order_by(Expense.date.asc(), Expense.id.asc())
+        .all()
+    )
+    exps_by_order = {}
+    for e in expenses:
+        exps_by_order.setdefault(e.barter_order_id, []).append(e)
+
+    rows = []
+    totals = {
+        'order_sum': Decimal(0),
+        'expenses_sum': Decimal(0),
+        'payments_sum': Decimal(0),
+        'covered': Decimal(0),
+        'remaining': Decimal(0),
+    }
+
+    for order in all_barter:
+        order_date = order.date.date() if hasattr(order.date, 'date') else order.date
+        ship_list = ships_by_order.get(order.id) or []
+        pay_list = pays_by_order.get(order.id) or []
+        exp_list = exps_by_order.get(order.id) or []
+
+        # Период: заказ попадает, если дата заказа / отгрузки / оплаты / расхода в диапазоне
+        if f_start or f_end:
+            in_period = _date_in_range(order_date, f_start, f_end)
+            if not in_period:
+                in_period = any(_date_in_range(d.date, f_start, f_end) for d in ship_list)
+            if not in_period:
+                in_period = any(_date_in_range(p.date, f_start, f_end) for p in pay_list)
+            if not in_period:
+                in_period = any(_date_in_range(e.date, f_start, f_end) for e in exp_list)
+            if not in_period:
+                continue
+
+        order_sum = Decimal(str(order.net_sum if order.agency_enabled else order.total_sum or 0))
+
+        lines = []
+        for item in (order.items or []):
+            unit = Decimal(str(item.net_unit_price if order.agency_enabled else (item.price or 0)))
+            qty = Decimal(int(item.quantity or 0))
+            lines.append({
+                'name': item.plant.name if item.plant else '—',
+                'size': item.size.name if item.size else '—',
+                'field': item.field.name if item.field else '—',
+                'qty': int(qty),
+                'price': unit,
+                'sum': unit * qty,
+            })
+
+        shipments = []
+        ship_dates = []
+        for doc in ship_list:
+            doc_sum = Decimal(0)
+            doc_items = []
+            price_map = {
+                (i.plant_id, i.size_id, i.field_id): (
+                    Decimal(str(i.net_unit_price if order.agency_enabled else (i.price or 0)))
+                )
+                for i in (order.items or [])
+            }
+            for r in (doc.rows or []):
+                price = price_map.get((r.plant_id, r.size_id, r.field_from_id), Decimal(0))
+                qty = Decimal(int(r.quantity or 0))
+                row_sum = price * qty
+                doc_sum += row_sum
+                doc_items.append({
+                    'name': r.plant.name if r.plant else '—',
+                    'size': r.size.name if r.size else '—',
+                    'field': r.field_from.name if r.field_from else '—',
+                    'qty': int(qty),
+                    'price': price,
+                    'sum': row_sum,
+                })
+            ship_date = doc.date.date() if hasattr(doc.date, 'date') else doc.date
+            if ship_date:
+                ship_dates.append(ship_date)
+            shipments.append({
+                'doc_id': doc.id,
+                'date': ship_date,
+                'sum': doc_sum,
+                'items': doc_items,
+            })
+
+        payment_rows = []
+        payments_sum = Decimal(0)
+        for p in pay_list:
+            amt = Decimal(str(p.amount or 0))
+            payments_sum += amt
+            payment_rows.append({
+                'id': p.id,
+                'date': p.date,
+                'amount': amt,
+                'payment_type': p.payment_type or 'cashless',
+                'type_label': _PAYMENT_TYPE_LABELS.get(p.payment_type or 'cashless', p.payment_type or '—'),
+                'comment': (p.comment or '').strip(),
+            })
+
+        expense_rows = []
+        expenses_sum = Decimal(0)
+        for e in exp_list:
+            amt = Decimal(str(e.amount or 0))
+            expenses_sum += amt
+            inv = e.invoice
+            expense_rows.append({
+                'id': e.id,
+                'date': e.date,
+                'amount': amt,
+                'description': (e.description or '').strip(),
+                'budget_item': e.item.name if e.item else '—',
+                'payment_type': e.payment_type or '',
+                'invoice_id': e.invoice_id,
+                'invoice_name': (inv.original_name if inv else '') or '',
+                'invoice_amount': Decimal(str(inv.amount or 0)) if inv else None,
+                'invoice_due': inv.due_date if inv else None,
+            })
+
+        # Закрытие взаимозачёта — расходы с barter_order_id (как в карточке заказа)
+        covered = expenses_sum
+        remaining = order_sum - covered
+
+        ship_dates_sorted = sorted({d for d in ship_dates if d})
+        pay_dates = sorted({p['date'] for p in payment_rows if p['date']})
+        exp_dates = sorted({e['date'] for e in expense_rows if e['date']})
+
+        rows.append({
+            'order_id': order.id,
+            'order_date': order_date,
+            'invoice_number': order.invoice_number or '',
+            'invoice_date': order.invoice_date,
+            'invoice_label': _invoice_label_for_order(order),
+            'agency_enabled': bool(order.agency_enabled),
+            'order_sum': order_sum,
+            'lines': lines,
+            'shipments': shipments,
+            'ship_dates': ship_dates_sorted,
+            'ship_dates_label': ', '.join(d.strftime('%d.%m.%Y') for d in ship_dates_sorted) or '—',
+            'payments': payment_rows,
+            'pay_dates': pay_dates,
+            'pay_dates_label': ', '.join(d.strftime('%d.%m.%Y') for d in pay_dates) or '—',
+            'payments_sum': payments_sum,
+            'expenses': expense_rows,
+            'exp_dates': exp_dates,
+            'exp_dates_label': ', '.join(d.strftime('%d.%m.%Y') for d in exp_dates) or '—',
+            'expenses_sum': expenses_sum,
+            'covered': covered,
+            'remaining': remaining,
+        })
+
+        totals['order_sum'] += order_sum
+        totals['expenses_sum'] += expenses_sum
+        totals['payments_sum'] += payments_sum
+        totals['covered'] += covered
+        totals['remaining'] += remaining
+
+    return rows, totals
+
+
+@bp.route('/reports/barter-reconciliation')
+@login_required
+def reports_barter_reconciliation():
+    """Отдельный акт сверки по взаимозачёту (не трогает обычную сверку)."""
+    clients = _barter_clients()
+    cid = request.args.get('client_id')
+    f_start = request.args.get('start_date')
+    f_end = request.args.get('end_date')
+
+    rows = []
+    totals = {
+        'order_sum': Decimal(0),
+        'expenses_sum': Decimal(0),
+        'payments_sum': Decimal(0),
+        'covered': Decimal(0),
+        'remaining': Decimal(0),
+    }
+    client_name = ''
+
+    if cid:
+        try:
+            client_obj = Client.query.get(int(cid))
+            client_name = client_obj.name if client_obj else 'Неизвестный'
+            rows, totals = build_barter_reconciliation(int(cid), f_start, f_end)
+        except Exception as e:
+            flash(f'Ошибка сверки взаимозачёта: {e}', 'danger')
+            print(f'BARTER RECONCILIATION ERROR: {e}')
+
+    return render_template(
+        'finance/barter_reconciliation.html',
+        clients=clients,
+        rows=rows,
+        totals=totals,
+        filters={'client_id': cid, 'start': f_start, 'end': f_end},
+        client_name=client_name,
+        current_url=request.url,
+    )
+
+
+@bp.route('/reports/barter-reconciliation/export')
+@login_required
+def reports_barter_reconciliation_export():
+    """Excel взаимозачёта: лист расшифровки заказов + лист оплат и расходов по счетам."""
+    cid = request.args.get('client_id')
+    f_start = request.args.get('start_date')
+    f_end = request.args.get('end_date')
+    if not cid:
+        return redirect(url_for('finance.reports_barter_reconciliation'))
+
+    client_obj = Client.query.get(int(cid))
+    client_name = client_obj.name if client_obj else 'Неизвестный'
+    rows, _totals = build_barter_reconciliation(int(cid), f_start, f_end)
+
+    groups = []
+    for row in rows:
+        lines = []
+        if row.get('shipments'):
+            for ship in row['shipments']:
+                sd = ship['date'].strftime('%d.%m.%Y') if ship.get('date') else ''
+                for item in (ship.get('items') or []):
+                    lines.append({
+                        'name': item['name'],
+                        'size': item['size'],
+                        'field': item['field'],
+                        'qty': float(item['qty']),
+                        'price': float(item['price']),
+                        'sum': float(item['sum']),
+                        'ship_date': sd,
+                    })
+        if not lines:
+            od = row['order_date'].strftime('%d.%m.%Y') if row.get('order_date') else ''
+            for item in (row.get('lines') or []):
+                lines.append({
+                    'name': item['name'],
+                    'size': item['size'],
+                    'field': item['field'],
+                    'qty': float(item['qty']),
+                    'price': float(item['price']),
+                    'sum': float(item['sum']),
+                    'ship_date': od,
+                })
+
+        payments = []
+        for p in (row.get('payments') or []):
+            number = (p.get('comment') or '').strip() or p.get('type_label') or p.get('id')
+            payments.append({
+                'date': p['date'].strftime('%d.%m.%Y') if p.get('date') else '',
+                'number': number,
+                'amount': float(p['amount']),
+                'payment_type': p.get('payment_type') or 'cashless',
+            })
+
+        expenses = []
+        for e in (row.get('expenses') or []):
+            expenses.append({
+                'date': e['date'].strftime('%d.%m.%Y') if e.get('date') else '',
+                'amount': float(e['amount']),
+                'description': e.get('description') or '',
+                'budget_item': e.get('budget_item') or '',
+                'invoice_id': e.get('invoice_id'),
+                'invoice_name': e.get('invoice_name') or '',
+                'invoice_amount': float(e['invoice_amount']) if e.get('invoice_amount') is not None else None,
+                'invoice_due': e['invoice_due'].strftime('%d.%m.%Y') if e.get('invoice_due') else '',
+            })
+
+        groups.append({
+            'order_id': row['order_id'],
+            'pp': row['order_id'],
+            'client': client_name,
+            'invoice': row.get('invoice_label') or f"Заказ #{row['order_id']}",
+            'lines': lines,
+            'payments': payments,
+            'expenses': expenses,
+        })
+
+    wb = Workbook()
+    _write_detail_excel_two_sheets(
+        wb, client_name, f_start, f_end, groups,
+        title_prefix="Сверка взаимозачёта",
+    )
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    safe_name = re.sub(r'[^\w\-]+', '_', client_name, flags=re.UNICODE)[:40]
+    filename = f"Vzaimozachet_{safe_name}_{f_start or ''}_{f_end or ''}.xlsx"
+    return send_file(buf, download_name=filename, as_attachment=True)
 
 
 def _order_payments_allowed():

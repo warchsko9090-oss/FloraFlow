@@ -1,0 +1,515 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header">
+    <div>
+        <div class="page-title">
+            <i class="fas fa-handshake text-warning"></i>
+            Сверка взаимозачёта
+        </div>
+        <div class="page-subtitle">
+            Отдельный акт для клиентов на взаимозачёте: заказы, позиции, отгрузки, оплаты и закрывающие расходы.
+        </div>
+    </div>
+    <div class="page-actions">
+        <a class="btn btn-outline-secondary btn-sm" href="{{ url_for('finance.reports_reconciliation') }}" hx-boost="false">
+            <i class="fas fa-file-contract me-1"></i> Обычный акт сверки
+        </a>
+    </div>
+</div>
+
+<ul class="nav nav-tabs mb-3">
+  <li class="nav-item">
+      <a class="nav-link" href="{{ url_for('finance.reports_reconciliation') }}">
+          <i class="fas fa-handshake text-primary me-1"></i> Сверка
+      </a>
+  </li>
+  <li class="nav-item">
+      <a class="nav-link active" href="{{ url_for('finance.reports_barter_reconciliation') }}">
+          <i class="fas fa-exchange-alt text-warning me-1"></i> Взаимозачёт
+      </a>
+  </li>
+  <li class="nav-item">
+      <a class="nav-link" href="{{ url_for('finance.reports_turnover') }}">
+          <i class="fas fa-exchange-alt text-warning me-1"></i> Оборот
+      </a>
+  </li>
+  {% if current_user.role in ['admin', 'executive'] %}
+  <li class="nav-item">
+      <a class="nav-link" href="{{ url_for('finance.reports_financial') }}">
+          <i class="fas fa-piggy-bank text-success me-1"></i> Результат
+      </a>
+  </li>
+  {% endif %}
+</ul>
+
+<style>
+  .barter-page .barter-filters {
+    border-radius: 10px;
+    border: 1px solid #d7e3d9;
+    box-shadow: 0 1px 2px rgba(40, 70, 45, 0.06);
+  }
+  .barter-page .barter-table-wrap {
+    border-radius: 10px;
+    border: 1px solid #d7e3d9;
+    overflow: hidden;
+    box-shadow: 0 1px 2px rgba(40, 70, 45, 0.06);
+  }
+  .barter-page .barter-table {
+    border-collapse: collapse;
+    font-size: 13px;
+    margin: 0;
+  }
+  .barter-page .barter-table thead th {
+    background: #eaf4eb;
+    border-bottom: 1px solid #d7e3d9;
+    text-transform: uppercase;
+    font-size: 11px;
+    letter-spacing: 0.03em;
+    color: #5a6b5c;
+    font-weight: 700;
+    vertical-align: middle;
+  }
+  .barter-page .barter-order-row {
+    border-top: 1px solid #e8eee9;
+    background: #fffef8;
+  }
+  .barter-page .barter-order-row td {
+    vertical-align: middle;
+  }
+  .barter-page .status-strip {
+    box-shadow: inset 4px 0 0 #f0ad4e;
+  }
+  .barter-page .status-strip.is-closed {
+    box-shadow: inset 4px 0 0 #28a745;
+  }
+  .barter-page .status-strip.is-over {
+    box-shadow: inset 4px 0 0 #6c757d;
+  }
+  .barter-page .badge-soft {
+    border-radius: 6px;
+    font-weight: 600;
+  }
+  .barter-page .detail-block {
+    background: #f3f6f3;
+    padding: 10px 12px 12px 36px;
+  }
+  .barter-page .detail-card {
+    background: #fff;
+    border: 1px solid #e4ebe5;
+    border-radius: 8px;
+    margin-bottom: 8px;
+  }
+  .barter-page .detail-card h6 {
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #6b7a6d;
+    margin: 0;
+    padding: 8px 12px;
+    border-bottom: 1px solid #eef2ee;
+  }
+  .barter-page .mini-table {
+    font-size: 12px;
+    margin: 0;
+  }
+  .barter-page .mini-table th {
+    background: #f7faf7;
+    font-weight: 600;
+    color: #6b7a6d;
+  }
+  .barter-page .summary-chip {
+    border-radius: 10px;
+    border: 1px solid #d7e3d9;
+    background: #fff;
+    padding: 12px 14px;
+  }
+</style>
+
+<div class="barter-page">
+  <div class="card p-3 mb-3 bg-light barter-filters">
+    <form method="GET" action="{{ url_for('finance.reports_barter_reconciliation') }}"
+          class="d-flex gap-3 align-items-end flex-wrap justify-content-between" hx-boost="false">
+      <div class="d-flex gap-3 align-items-end flex-wrap">
+        <div>
+          <label class="form-label small fw-bold text-muted text-uppercase">Клиент (взаимозачёт)</label>
+          <select name="client_id" class="form-select form-select-sm select-search" required style="min-width: 260px;">
+            <option value="" disabled {% if not filters.get('client_id') %}selected{% endif %}>Выберите клиента</option>
+            {% for c in clients %}
+            <option value="{{ c.id }}" {% if filters.get('client_id')|int == c.id %}selected{% endif %}>{{ c.name }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div>
+          <label class="form-label small fw-bold text-muted text-uppercase">Период</label>
+          <div class="input-group input-group-sm">
+            <input type="date" name="start_date" value="{{ filters.get('start') or '' }}" class="form-control">
+            <span class="input-group-text bg-white">-</span>
+            <input type="date" name="end_date" value="{{ filters.get('end') or '' }}" class="form-control">
+          </div>
+        </div>
+        <button class="btn btn-warning btn-sm px-4 text-dark fw-bold">
+          <i class="fas fa-sync-alt"></i> Сформировать
+        </button>
+      </div>
+      <div class="d-flex gap-2">
+        {% if filters.get('client_id') %}
+        <a href="{{ url_for('finance.reports_barter_reconciliation_export', client_id=filters.get('client_id'), start_date=filters.get('start'), end_date=filters.get('end')) }}"
+           class="btn btn-success btn-sm shadow-sm fw-bold" hx-boost="false"
+           title="Два листа: расшифровка заказов и оплаты + расходы по счетам">
+          <i class="fas fa-file-excel me-1"></i> Excel
+        </a>
+        <button type="button" class="btn btn-outline-secondary btn-sm" onclick="expandAllBarter()" title="Раскрыть все">
+          <i class="fas fa-angle-double-down"></i>
+        </button>
+        <button type="button" class="btn btn-outline-secondary btn-sm" onclick="collapseAllBarter()" title="Свернуть все">
+          <i class="fas fa-angle-double-up"></i>
+        </button>
+        {% endif %}
+      </div>
+    </form>
+    {% if not clients %}
+    <div class="small text-muted mt-2">Нет клиентов с заказами «Взаимозачёт».</div>
+    {% endif %}
+  </div>
+
+  {% if filters.get('client_id') %}
+  <div class="row g-2 mb-3">
+    <div class="col-6 col-md-3">
+      <div class="summary-chip">
+        <div class="small text-muted text-uppercase">Заказы</div>
+        <div class="fs-5 fw-bold text-warning">{{ totals.order_sum|money }}</div>
+      </div>
+    </div>
+    <div class="col-6 col-md-3">
+      <div class="summary-chip">
+        <div class="small text-muted text-uppercase">Закрыто расходами</div>
+        <div class="fs-5 fw-bold text-success">{{ totals.covered|money }}</div>
+      </div>
+    </div>
+    <div class="col-6 col-md-3">
+      <div class="summary-chip">
+        <div class="small text-muted text-uppercase">Оплаты по заказам</div>
+        <div class="fs-5 fw-bold">{{ totals.payments_sum|money }}</div>
+      </div>
+    </div>
+    <div class="col-6 col-md-3">
+      <div class="summary-chip">
+        <div class="small text-muted text-uppercase">Остаток долга</div>
+        <div class="fs-5 fw-bold {% if totals.remaining > 0 %}text-danger{% elif totals.remaining < 0 %}text-secondary{% else %}text-success{% endif %}">
+          {{ totals.remaining|money }}
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card border-0 barter-table-wrap">
+    <div class="card-header bg-white fw-bold d-flex justify-content-between align-items-center py-3 flex-wrap gap-2">
+      <span>
+        <i class="fas fa-file-contract text-warning me-2"></i>
+        Взаимозачёт: {{ client_name }}
+        <span class="badge bg-secondary badge-soft ms-2">{{ rows|length }} зак.</span>
+      </span>
+      <span class="badge badge-soft {% if totals.remaining > 0 %}bg-danger{% elif totals.remaining < 0 %}bg-secondary{% else %}bg-success{% endif %} fs-6">
+        {% if totals.remaining > 0 %}
+          Долг клиента: {{ totals.remaining|money }}
+        {% elif totals.remaining < 0 %}
+          Перекрыто сверх: {{ (-totals.remaining)|money }}
+        {% else %}
+          Закрыто
+        {% endif %}
+      </span>
+    </div>
+
+    {% if not rows %}
+    <div class="p-4 text-muted">За выбранный период бартер-заказов нет.</div>
+    {% else %}
+    <div class="table-responsive d-none d-md-block">
+      <table class="table barter-table mb-0">
+        <thead>
+          <tr>
+            <th style="width:36px;" class="text-center">#</th>
+            <th style="width:100px;">Дата заказа</th>
+            <th style="width:90px;">Заказ</th>
+            <th>Счёт</th>
+            <th style="width:120px;">Отгрузки</th>
+            <th style="width:120px;">Оплаты</th>
+            <th style="width:120px;">Расходы</th>
+            <th class="text-end" style="width:120px;">Сумма</th>
+            <th class="text-end" style="width:120px;">Закрыто</th>
+            <th class="text-end" style="width:120px;">Остаток</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in rows %}
+          {% set strip_cls = 'is-closed' if row.remaining == 0 else ('is-over' if row.remaining < 0 else '') %}
+          <tr class="barter-order-row status-strip {{ strip_cls }}">
+            <td class="text-center">
+              <button class="btn btn-link p-0 text-decoration-none btn-sm text-muted barter-toggler"
+                      type="button" data-bs-toggle="collapse" data-bs-target="#barter_detail_{{ loop.index }}">
+                <i class="fas fa-plus-square"></i>
+              </button>
+            </td>
+            <td class="small text-muted">{{ row.order_date.strftime('%d.%m.%Y') if row.order_date else '—' }}</td>
+            <td>
+              <a href="{{ url_for('orders.order_detail', order_id=row.order_id, return_to=current_url) }}"
+                 class="fw-bold text-decoration-none">#{{ row.order_id }}</a>
+              {% if row.agency_enabled %}
+              <span class="badge bg-info text-dark badge-soft ms-1" title="В сумму входит только наша часть">наш</span>
+              {% endif %}
+            </td>
+            <td>
+              {% if row.invoice_label %}
+                <span class="fw-bold">{{ row.invoice_label }}</span>
+              {% else %}
+                <span class="text-muted small">—</span>
+              {% endif %}
+            </td>
+            <td class="small">{{ row.ship_dates_label }}</td>
+            <td class="small">{{ row.pay_dates_label }}</td>
+            <td class="small">{{ row.exp_dates_label }}</td>
+            <td class="text-end fw-bold text-warning">{{ row.order_sum|money }}</td>
+            <td class="text-end fw-bold text-success">{{ row.covered|money }}</td>
+            <td class="text-end fw-bold {% if row.remaining > 0 %}text-danger{% elif row.remaining < 0 %}text-secondary{% else %}text-success{% endif %}">
+              {{ row.remaining|money }}
+            </td>
+          </tr>
+          <tr class="collapse barter-detail-row" id="barter_detail_{{ loop.index }}">
+            <td colspan="10" class="p-0 border-0">
+              <div class="detail-block">
+                <div class="detail-card">
+                  <h6><i class="fas fa-leaf me-1"></i> Позиции заказа (цена × кол-во)</h6>
+                  {% if row.lines %}
+                  <table class="table table-sm mini-table">
+                    <thead>
+                      <tr>
+                        <th>Наименование</th>
+                        <th>Размер</th>
+                        <th>Поле</th>
+                        <th class="text-end">Цена</th>
+                        <th class="text-center">Кол-во</th>
+                        <th class="text-end">Сумма</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {% for item in row.lines %}
+                      <tr>
+                        <td>{{ item.name }}</td>
+                        <td>{{ item.size }}</td>
+                        <td class="text-muted">{{ item.field }}</td>
+                        <td class="text-end">{{ item.price|money }}</td>
+                        <td class="text-center fw-bold">{{ item.qty }}</td>
+                        <td class="text-end fw-bold">{{ item.sum|money }}</td>
+                      </tr>
+                      {% endfor %}
+                    </tbody>
+                  </table>
+                  {% else %}
+                  <div class="p-2 small text-muted">Нет позиций.</div>
+                  {% endif %}
+                </div>
+
+                <div class="detail-card">
+                  <h6><i class="fas fa-truck me-1"></i> Отгрузки</h6>
+                  {% if row.shipments %}
+                  <table class="table table-sm mini-table">
+                    <thead>
+                      <tr>
+                        <th style="width:100px;">Дата</th>
+                        <th>Документ</th>
+                        <th class="text-end">Сумма</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {% for ship in row.shipments %}
+                      <tr>
+                        <td class="fw-bold">{{ ship.date.strftime('%d.%m.%Y') if ship.date else '—' }}</td>
+                        <td>Отгрузка #{{ ship.doc_id }} · {{ ship.items|length }} поз.</td>
+                        <td class="text-end fw-bold">{{ ship.sum|money }}</td>
+                      </tr>
+                      {% for item in ship.items %}
+                      <tr class="text-muted">
+                        <td></td>
+                        <td class="ps-3">↳ {{ item.name }} · {{ item.size }} · {{ item.field }} · {{ item.qty }} × {{ item.price|money }}</td>
+                        <td class="text-end">{{ item.sum|money }}</td>
+                      </tr>
+                      {% endfor %}
+                      {% endfor %}
+                    </tbody>
+                  </table>
+                  {% else %}
+                  <div class="p-2 small text-muted">Отгрузок нет.</div>
+                  {% endif %}
+                </div>
+
+                <div class="detail-card">
+                  <h6><i class="fas fa-money-bill-wave me-1"></i> Оплаты по заказу</h6>
+                  {% if row.payments %}
+                  <table class="table table-sm mini-table">
+                    <thead>
+                      <tr>
+                        <th style="width:100px;">Дата</th>
+                        <th>Тип</th>
+                        <th>Комментарий</th>
+                        <th class="text-end">Сумма</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {% for p in row.payments %}
+                      <tr>
+                        <td class="fw-bold text-success">{{ p.date.strftime('%d.%m.%Y') if p.date else '—' }}</td>
+                        <td><span class="badge bg-light text-dark border badge-soft">{{ p.type_label }}</span></td>
+                        <td class="text-muted">{{ p.comment or '—' }}</td>
+                        <td class="text-end fw-bold text-success">{{ p.amount|money }}</td>
+                      </tr>
+                      {% endfor %}
+                    </tbody>
+                  </table>
+                  {% else %}
+                  <div class="p-2 small text-muted">Оплат нет.</div>
+                  {% endif %}
+                </div>
+
+                <div class="detail-card">
+                  <h6><i class="fas fa-receipt me-1"></i> Расходы, закрывающие заказ / счёт</h6>
+                  {% if row.expenses %}
+                  <table class="table table-sm mini-table">
+                    <thead>
+                      <tr>
+                        <th style="width:100px;">Дата</th>
+                        <th>Статья / описание</th>
+                        <th>Счёт поставщика</th>
+                        <th class="text-end">Сумма</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {% for e in row.expenses %}
+                      <tr>
+                        <td class="fw-bold text-success">{{ e.date.strftime('%d.%m.%Y') if e.date else '—' }}</td>
+                        <td>
+                          <div class="fw-bold">{{ e.budget_item }}</div>
+                          {% if e.description %}<div class="text-muted small">{{ e.description }}</div>{% endif %}
+                        </td>
+                        <td>
+                          {% if e.invoice_id %}
+                            <span class="fw-bold">#{{ e.invoice_id }}</span>
+                            {% if e.invoice_name %}<span class="text-muted"> · {{ e.invoice_name }}</span>{% endif %}
+                            {% if e.invoice_amount is not none %}<div class="small text-muted">сумма счёта {{ e.invoice_amount|money }}</div>{% endif %}
+                            {% if e.invoice_due %}<div class="small text-muted">срок {{ e.invoice_due.strftime('%d.%m.%Y') }}</div>{% endif %}
+                          {% else %}
+                            <span class="text-muted">—</span>
+                          {% endif %}
+                        </td>
+                        <td class="text-end fw-bold text-success">{{ e.amount|money }}</td>
+                      </tr>
+                      {% endfor %}
+                    </tbody>
+                  </table>
+                  {% else %}
+                  <div class="p-2 small text-muted">Закрывающих расходов нет.</div>
+                  {% endif %}
+                </div>
+              </div>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+        <tfoot class="bg-light border-top">
+          <tr class="align-middle">
+            <td colspan="7" class="text-end fw-bold text-uppercase py-3 pe-3">Итого</td>
+            <td class="text-end fw-bold text-warning py-3">{{ totals.order_sum|money }}</td>
+            <td class="text-end fw-bold text-success py-3">{{ totals.covered|money }}</td>
+            <td class="text-end fw-bold py-3 {% if totals.remaining > 0 %}text-danger{% else %}text-success{% endif %}">
+              {{ totals.remaining|money }}
+            </td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+
+    <!-- Mobile -->
+    <div class="d-md-none p-2 bg-light">
+      {% for row in rows %}
+      <div class="card shadow-sm mb-3 border-0">
+        <div class="card-body p-3">
+          <div class="d-flex justify-content-between align-items-start mb-2">
+            <div>
+              <div class="small text-muted">{{ row.order_date.strftime('%d.%m.%Y') if row.order_date else '—' }}</div>
+              <a href="{{ url_for('orders.order_detail', order_id=row.order_id) }}" class="fw-bold fs-6 text-decoration-none">Заказ #{{ row.order_id }}</a>
+            </div>
+            {% if row.invoice_label %}
+            <span class="badge bg-secondary badge-soft">{{ row.invoice_label }}</span>
+            {% endif %}
+          </div>
+          <div class="row g-2 text-center small mb-2">
+            <div class="col-4 border-end">
+              <span class="text-muted">Сумма</span><br>
+              <span class="fw-bold text-warning">{{ row.order_sum|money_int }}</span>
+            </div>
+            <div class="col-4 border-end">
+              <span class="text-muted">Закрыто</span><br>
+              <span class="fw-bold text-success">{{ row.covered|money_int }}</span>
+            </div>
+            <div class="col-4">
+              <span class="text-muted">Остаток</span><br>
+              <span class="fw-bold {% if row.remaining > 0 %}text-danger{% else %}text-success{% endif %}">{{ row.remaining|money_int }}</span>
+            </div>
+          </div>
+          <div class="small text-muted mb-2">
+            Отгрузки: {{ row.ship_dates_label }}<br>
+            Оплаты: {{ row.pay_dates_label }}<br>
+            Расходы: {{ row.exp_dates_label }}
+          </div>
+          <button class="btn btn-outline-secondary btn-sm w-100" type="button"
+                  data-bs-toggle="collapse" data-bs-target="#mob_barter_{{ loop.index }}">
+            Развернуть детали <i class="fas fa-chevron-down"></i>
+          </button>
+          <div class="collapse mt-2" id="mob_barter_{{ loop.index }}">
+            {% for item in row.lines %}
+            <div class="p-2 border rounded mb-2 bg-white small">
+              <div class="fw-bold">{{ item.name }}</div>
+              <div class="text-muted">{{ item.size }} · {{ item.field }}</div>
+              <div class="d-flex justify-content-between border-top mt-1 pt-1">
+                <span>{{ item.qty }} × {{ item.price|money_int }}</span>
+                <span class="fw-bold">{{ item.sum|money_int }}</span>
+              </div>
+            </div>
+            {% endfor %}
+            {% for e in row.expenses %}
+            <div class="p-2 border rounded mb-2 bg-white small border-success">
+              <div class="text-success fw-bold">{{ e.date.strftime('%d.%m.%Y') if e.date else '—' }} · расход</div>
+              <div>{{ e.budget_item }}{% if e.description %} — {{ e.description }}{% endif %}</div>
+              {% if e.invoice_id %}<div class="text-muted">Счёт #{{ e.invoice_id }} {{ e.invoice_name }}</div>{% endif %}
+              <div class="fw-bold text-success text-end">{{ e.amount|money_int }}</div>
+            </div>
+            {% endfor %}
+          </div>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </div>
+  {% elif clients %}
+  <div class="alert alert-light border">Выберите клиента с взаимозачётом и нажмите «Сформировать».</div>
+  {% endif %}
+</div>
+
+<script>
+function expandAllBarter() {
+  document.querySelectorAll('.barter-detail-row').forEach(el => {
+    bootstrap.Collapse.getOrCreateInstance(el, {toggle: false}).show();
+  });
+  document.querySelectorAll('[id^="mob_barter_"]').forEach(el => {
+    bootstrap.Collapse.getOrCreateInstance(el, {toggle: false}).show();
+  });
+}
+function collapseAllBarter() {
+  document.querySelectorAll('.barter-detail-row').forEach(el => {
+    bootstrap.Collapse.getOrCreateInstance(el, {toggle: false}).hide();
+  });
+  document.querySelectorAll('[id^="mob_barter_"]').forEach(el => {
+    bootstrap.Collapse.getOrCreateInstance(el, {toggle: false}).hide();
+  });
+}
+</script>
+{% endblock %}
