@@ -1583,7 +1583,7 @@
                     </div>
 
                     {# 2. Отчёты #}
-                    <div class="sidebar-group {% if budget_active or fin_ep in ('finance.cost_report', 'finance.reports_reconciliation', 'finance.reports_investor') %}open has-active{% endif %}">
+                    <div class="sidebar-group {% if budget_active or fin_ep in ('finance.cost_report', 'finance.reports_reconciliation', 'finance.reports_barter_reconciliation', 'finance.reports_investor') %}open has-active{% endif %}">
                         <button type="button" class="sidebar-link sidebar-group-toggle">
                             <span class="sl-icon"><i class="fas fa-chart-pie"></i></span>
                             <span class="sl-label">Отчёты</span>
@@ -1601,6 +1601,10 @@
                             <a class="sidebar-link {% if fin_ep == 'finance.reports_reconciliation' %}active{% endif %}" href="{{ url_for('finance.reports_reconciliation') }}">
                                 <span class="sl-icon"><i class="fas fa-handshake"></i></span>
                                 <span class="sl-label">Акт сверки</span>
+                            </a>
+                            <a class="sidebar-link {% if fin_ep == 'finance.reports_barter_reconciliation' %}active{% endif %}" href="{{ url_for('finance.reports_barter_reconciliation') }}">
+                                <span class="sl-icon"><i class="fas fa-exchange-alt"></i></span>
+                                <span class="sl-label">Взаимозачёт</span>
                             </a>
                             <a class="sidebar-link {% if fin_ep == 'finance.reports_investor' %}active{% endif %}" href="{{ url_for('finance.reports_investor') }}">
                                 <span class="sl-icon"><i class="fas fa-briefcase"></i></span>
@@ -1667,6 +1671,10 @@
                     <a class="sidebar-link {% if fin_ep == 'finance.reports_reconciliation' %}active{% endif %}" href="{{ url_for('finance.reports_reconciliation') }}">
                         <span class="sl-icon"><i class="fas fa-handshake"></i></span>
                         <span class="sl-label">Акт сверки</span>
+                    </a>
+                    <a class="sidebar-link {% if fin_ep == 'finance.reports_barter_reconciliation' %}active{% endif %}" href="{{ url_for('finance.reports_barter_reconciliation') }}">
+                        <span class="sl-icon"><i class="fas fa-exchange-alt"></i></span>
+                        <span class="sl-label">Взаимозачёт</span>
                     </a>
                     <a class="sidebar-link {% if fin_ep == 'finance.reports_order_payments' %}active{% endif %}" href="{{ url_for('finance.reports_order_payments') }}">
                         <span class="sl-icon"><i class="fas fa-money-bill-wave"></i></span>
@@ -1958,6 +1966,7 @@
             <a class="drawer-link" href="{{ url_for('finance.budget') }}"><i class="fas fa-wallet"></i> Бюджет</a>
             <a class="drawer-link" href="{{ url_for('finance.cost_report') }}"><i class="fas fa-calculator"></i> Себестоимость</a>
             <a class="drawer-link" href="{{ url_for('finance.reports_reconciliation') }}"><i class="fas fa-handshake"></i> Акт сверки</a>
+            <a class="drawer-link" href="{{ url_for('finance.reports_barter_reconciliation') }}"><i class="fas fa-exchange-alt"></i> Взаимозачёт</a>
             <a class="drawer-link" href="{{ url_for('finance.reports_investor') }}"><i class="fas fa-briefcase"></i> Партнёр</a>
             <div class="drawer-subgroup-title">Проекты</div>
             <a class="drawer-link" href="{{ url_for('finance.projects_list') }}"><i class="fas fa-tasks"></i> Проекты</a>
@@ -1973,6 +1982,7 @@
             <a class="drawer-link" href="{{ url_for('finance.reports_calculator') }}"><i class="fas fa-divide"></i> Калькулятор партнёра</a>
             {% else %}
             <a class="drawer-link" href="{{ url_for('finance.reports_reconciliation') }}"><i class="fas fa-handshake"></i> Акт сверки</a>
+            <a class="drawer-link" href="{{ url_for('finance.reports_barter_reconciliation') }}"><i class="fas fa-exchange-alt"></i> Взаимозачёт</a>
             <a class="drawer-link" href="{{ url_for('finance.reports_order_payments') }}"><i class="fas fa-money-bill-wave"></i> Поступления ДС</a>
             {% endif %}
         </div>
