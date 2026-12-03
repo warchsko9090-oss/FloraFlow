@@ -127,7 +127,7 @@
                     <a href="{{ url_for('finance.reports_reconciliation_export_detail', client_id=filters.get('client_id'), start_date=filters.get('start'), end_date=filters.get('end')) }}" 
                        class="btn btn-outline-success btn-sm shadow-sm fw-bold" 
                        hx-boost="false"
-                       title="Позиции отгрузки: наименование, размер, поле, цена, оплаты">
+                       title="Два листа: расшифровка заказов и отдельно оплаты + расходы по счетам">
                         <i class="fas fa-table me-1"></i> Детальная сверка
                     </a>
                     {% if current_user.role == 'admin' and writeoff_orders|default([]) %}
