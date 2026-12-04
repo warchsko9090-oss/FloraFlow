@@ -2,8 +2,8 @@
 <#
 .SYNOPSIS
   Idempotent: ensure log dirs + FloraFlow-Logs-Cleanup + FloraFlow-Full-Daily-Backup
-  + FloraFlow-TG-Socks-Watchdog are registered. Safe to call from START-ALL after
-  every power-cycle / cold start.
+  + FloraFlow-TG-Socks-Watchdog + FloraFlow-Shop-Heartbeat are registered.
+  Safe to call from START-ALL after every power-cycle / cold start.
 
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File C:\FloraFlow\scripts\ensure-server-ops-tasks.ps1
@@ -15,7 +15,8 @@ param(
   [string]$BackupScheduleTime = '03:00',
   [switch]$SkipBackupRegister,
   [switch]$SkipLogCleanupRegister,
-  [switch]$SkipTgSocksWatchdogRegister
+  [switch]$SkipTgSocksWatchdogRegister,
+  [switch]$SkipShopHeartbeatRegister
 )
 
 $ErrorActionPreference = 'Continue'
@@ -103,12 +104,28 @@ if (-not $SkipTgSocksWatchdogRegister) {
   }
 }
 
+if (-not $SkipShopHeartbeatRegister) {
+  $hb = Join-Path $PSScriptRoot 'shop-heartbeat.ps1'
+  if (Test-Path -LiteralPath $hb) {
+    try {
+      & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $hb -RegisterSchedule
+      Write-Ok 'FloraFlow-Shop-Heartbeat registered/refreshed (every 3 min)'
+    } catch {
+      Write-Warn "Shop-Heartbeat register: $($_.Exception.Message)"
+    }
+  } else {
+    Write-Warn "Missing $hb"
+  }
+}
+
 # Show task presence (no secrets)
 foreach ($name in @(
     'FloraFlow-Logs-Cleanup',
     'FloraFlow-Full-Daily-Backup',
     'FloraFlow-TG-SocksEgress',
-    'FloraFlow-TG-Socks-Watchdog'
+    'FloraFlow-TG-Socks-Watchdog',
+    'FloraFlow-Shop-Heartbeat',
+    'FloraFlow-Shop'
   )) {
   $t = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
   if ($t) {
