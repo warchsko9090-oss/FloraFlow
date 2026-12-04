@@ -6,6 +6,8 @@ Process + access logs for post-outage debugging. **Keep 7 days.**
 |------|----------|
 | `erp/erp-YYYY-MM-DD.log` | ERP waitress stdout/stderr (Flask/app logging) |
 | `shop/shop-YYYY-MM-DD.log` | Shop waitress stdout/stderr |
+| `shop/heartbeat-YYYY-MM-DD.log` | Shop liveness probe (every ~3 min) |
+| `shop/shop-death-YYYYMMDD-HHMMSS.log` | On fail: last shop lines + task/listeners + App/System events |
 | `caddy/caddy-YYYY-MM-DD.log` | Caddy process stdout/stderr |
 | `caddy/access-*.log` | Caddy access/server logs (native roll ~7d) |
 | `failover/watch-YYYY-MM-DD.log` | Failover watch task output |
