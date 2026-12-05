@@ -2,15 +2,9 @@ from flask import Blueprint, render_template, request, redirect, url_for, flash
 from flask_login import login_user, logout_user, login_required, current_user
 from app.models import db, User, BlockedIP
 from app.utils import log_action, msk_now
+from app.rate_limit import client_ip as get_client_ip, _is_loopback
 
 bp = Blueprint('auth', __name__)
-
-def get_client_ip():
-    """Получает реальный IP пользователя (даже если сайт за прокси Amvera/Nginx)"""
-    if request.headers.get('X-Forwarded-For'):
-        return request.headers.get('X-Forwarded-For').split(',')[0].strip()
-    return request.remote_addr
-
 
 def _parse_telegram_id(raw):
     text = (raw or '').strip()
@@ -34,8 +28,14 @@ def _assign_telegram_id(user, tg_id):
 @bp.route('/login', methods=['GET', 'POST'])
 def login():
     ip = get_client_ip()
-    block_record = BlockedIP.query.filter_by(ip_address=ip).first()
-    is_blocked = block_record and block_record.failed_attempts >= 3
+    # NEVER_BAN_LOOPBACK_FLORA: without correct X-Forwarded-For/X-Real-IP every client is 127.0.0.1;
+    # banning loopback locks ALL users behind Caddy.
+    if _is_loopback(ip):
+        block_record = None
+        is_blocked = False
+    else:
+        block_record = BlockedIP.query.filter_by(ip_address=ip).first()
+        is_blocked = bool(block_record and block_record.failed_attempts >= 3)
 
     # Если IP заблокирован (отбиваем запрос сразу же, не давая нагружать сервер)
     if is_blocked:
@@ -63,7 +63,11 @@ def login():
             return redirect(url_for('orders.orders_list'))
             
         else:
-            # Ошибка входа -> Увеличиваем счетчик
+            # Ошибка входа -> Увеличиваем счетчик (loopback never — see NEVER_BAN_LOOPBACK_FLORA)
+            if _is_loopback(ip):
+                flash('Неверный логин или пароль.', 'warning')
+                return render_template('auth/login.html', is_blocked=False)
+
             if not block_record:
                 block_record = BlockedIP(ip_address=ip, failed_attempts=1, locked_at=msk_now())
                 db.session.add(block_record)
