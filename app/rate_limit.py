@@ -11,11 +11,33 @@ from flask import abort, has_app_context, request
 _lock = threading.Lock()
 _hits: dict[str, list[float]] = {}
 
+# Waitress is loopback-only behind local Caddy; only trust forwarded headers from that proxy.
+_TRUSTED_PROXY_REMOTES = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
+
+
+def _is_loopback(ip: str | None) -> bool:
+    if not ip:
+        return False
+    value = ip.strip().lower()
+    return value in _TRUSTED_PROXY_REMOTES or value.startswith("127.")
+
 
 def client_ip() -> str:
-    if request.headers.get('X-Forwarded-For'):
-        return request.headers.get('X-Forwarded-For').split(',')[0].strip()
-    return request.remote_addr or 'unknown'
+    """Real client IP behind local Caddy (X-Forwarded-For / X-Real-IP from loopback only)."""
+    remote = (request.remote_addr or "").strip() or "unknown"
+    # ProxyFix may already have rewritten REMOTE_ADDR to the client.
+    if remote != "unknown" and not _is_loopback(remote):
+        return remote
+    if remote in _TRUSTED_PROXY_REMOTES or _is_loopback(remote):
+        xff = (request.headers.get("X-Forwarded-For") or "").strip()
+        if xff:
+            candidate = xff.split(",")[0].strip()
+            if candidate:
+                return candidate
+        xri = (request.headers.get("X-Real-IP") or "").strip()
+        if xri:
+            return xri
+    return remote
 
 
 def _prune(now: float, window: float) -> None:
