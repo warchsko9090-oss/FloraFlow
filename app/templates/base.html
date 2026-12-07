@@ -1577,6 +1577,22 @@
     document.addEventListener('DOMContentLoaded', function() { disableBoostForDownloads(); });
     document.addEventListener('htmx:afterSwap', function(evt) { disableBoostForDownloads(evt.detail.elt); });
 
+    // Soft migrate old PWA origin :8443 → default HTTPS :443 after page loads (no reinstall required for this hop).
+    (function () {
+        try {
+            if (location.protocol !== 'https:' || location.port !== '8443') return;
+            if (sessionStorage.getItem('ff_pwa_8443_migrate') === '1') return;
+            var dest = 'https://' + location.hostname + location.pathname + location.search + location.hash;
+            fetch('https://' + location.hostname + '/healthz', { cache: 'no-store', credentials: 'omit' })
+                .then(function (r) {
+                    if (!r || !r.ok) return;
+                    sessionStorage.setItem('ff_pwa_8443_migrate', '1');
+                    location.replace(dest);
+                })
+                .catch(function () {});
+        } catch (e) {}
+    })();
+
     // --- SERVICE WORKER & SMART CACHE WARMING ---
     let _warmCacheRunning = false;
     if ('serviceWorker' in navigator) {
