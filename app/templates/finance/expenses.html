@@ -992,12 +992,12 @@
 </script>
 
 <script>
-    // Данные о статьях бюджета проектов (генерируются сервером)
+    // Данные о статьях бюджета проектов (генерируются сервером; tojson = безопасный JS)
     const projectBudgets = {
         {% for p in active_projects %}
-        "{{ p.id }}": [
+        {{ p.id|tojson }}: [
             {% for item in p.budget_items %}
-            { id: "{{ item.id }}", name: "{{ item.name }}" },
+            { id: {{ item.id|tojson }}, name: {{ item.name|tojson }} },
             {% endfor %}
         ],
         {% endfor %}

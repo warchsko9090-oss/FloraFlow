@@ -77,7 +77,8 @@ def create_app():
         # x_for=1 безопасно только если waitress недоступен с сети (127.0.0.1)
         app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
 
-    # CSRF: Origin/Referer для cookie-сессий (без переписывания всех форм)
+    # CSRF: Origin/Referer для cookie-сессий (без Flask-WTF токенов во всех формах —
+    # PWA/login и hx-boost остаются рабочими). Логин/logout/public/TG exempt.
     @app.before_request
     def _csrf_origin_referer_guard():
         from flask import request, abort, session
@@ -85,7 +86,7 @@ def create_app():
             return None
         ep = request.endpoint or ''
         path = request.path or ''
-        # Публичные / бот / miniapp / логин — без Origin-CSRF
+        # Публичные / бот / miniapp / логин — без Origin-CSRF (PWA login не ломаем)
         if ep in ('auth.login', 'auth.logout', 'static'):
             return None
         if ep.startswith('public_client_api.') or ep.startswith('tg_pay.') or ep.startswith('tg_sale.') \

@@ -36,6 +36,35 @@ def _can_manage_order_tags(user=None):
     return (getattr(u, 'role', None) or '') in ('admin', 'executive')
 
 
+def _can_mutate_order(user=None):
+    """Письменные действия по заказу: менеджеры/руководство (не user2/brigadier)."""
+    u = user if user is not None else current_user
+    return (getattr(u, 'role', None) or '') in ('admin', 'executive', 'user', 'shop_manager')
+
+
+def _can_manage_payments(user=None):
+    """Оплаты и файлы платёжек — те же роли, что в UI заказа."""
+    return _can_mutate_order(user)
+
+
+def _payment_for_order(payment_id, order_id):
+    """Payment только если принадлежит этому заказу (защита от cross-object IDOR)."""
+    try:
+        pid = int(payment_id)
+    except (TypeError, ValueError):
+        return None
+    return Payment.query.filter_by(id=pid, order_id=order_id).first()
+
+
+def _item_for_order(item_id, order_id):
+    """OrderItem только если принадлежит этому заказу."""
+    try:
+        iid = int(item_id)
+    except (TypeError, ValueError):
+        return None
+    return OrderItem.query.filter_by(id=iid, order_id=order_id).first()
+
+
 def _order_is_fully_shipped(o):
     """Все позиции отгружены (qty > 0 и shipped >= quantity)."""
     if o.status in ('canceled', 'ghost') or o.is_deleted:
@@ -2486,6 +2515,9 @@ def order_apply_prices(order_id):
 @bp.route('/order/create', methods=['GET', 'POST'])
 @login_required
 def order_create():
+    if not _can_mutate_order(current_user):
+        flash('Доступ запрещен')
+        return redirect(url_for('orders.orders_list'))
     if request.method == 'POST':
         c_id = request.form.get('client')
         is_barter = request.form.get('is_barter') == 'on'
@@ -2894,7 +2926,7 @@ def order_detail(order_id):
     
     return_to = request.form.get('return_to') or request.args.get('return_to')
     if return_to == 'None': return_to = None
-    if current_user.role == 'user2' and request.method == 'POST': 
+    if request.method == 'POST' and not _can_mutate_order(current_user):
         flash('Доступ запрещен')
         if return_to:
             return redirect(return_to)
@@ -2967,8 +2999,8 @@ def order_detail(order_id):
             except Exception:
                 pass
 
-        elif 'delete_payment_file' in request.form and current_user.role in ['admin', 'executive', 'user', 'shop_manager']:
-            p = Payment.query.get(request.form.get('payment_id'))
+        elif 'delete_payment_file' in request.form and _can_manage_payments(current_user):
+            p = _payment_for_order(request.form.get('payment_id'), o.id)
             if p and p.file_path:
                 try:
                     if os.path.exists(p.file_path):
@@ -2979,9 +3011,11 @@ def order_detail(order_id):
                     log_action(f"Удалил файл оплаты в заказе #{o.id}")
                 except Exception as e:
                     flash(f'Ошибка удаления файла: {e}')
+            elif not p:
+                flash('Оплата не найдена в этом заказе', 'danger')
                     
-        elif 'upload_payment_file' in request.form and current_user.role in ['admin', 'executive', 'user', 'shop_manager']:
-            p = Payment.query.get(request.form.get('payment_id'))
+        elif 'upload_payment_file' in request.form and _can_manage_payments(current_user):
+            p = _payment_for_order(request.form.get('payment_id'), o.id)
             file = request.files.get('payment_file')
             if p and file and file.filename:
                 # Удаляем старый файл, если был
@@ -3001,9 +3035,11 @@ def order_detail(order_id):
                 db.session.commit()
                 flash('Файл загружен')
                 log_action(f"Загрузил файл оплаты в заказ #{o.id}")
+            elif not p:
+                flash('Оплата не найдена в этом заказе', 'danger')
                 
-        elif 'delete_payment' in request.form and current_user.role in ['admin', 'executive', 'user', 'shop_manager']:
-            p = Payment.query.get(request.form.get('payment_id'))
+        elif 'delete_payment' in request.form and _can_manage_payments(current_user):
+            p = _payment_for_order(request.form.get('payment_id'), o.id)
             if p:
                 if (p.payment_type or '') == 'writeoff' and current_user.role != 'admin':
                     flash('Удаление списания долга доступно только администратору', 'danger')
@@ -3018,9 +3054,11 @@ def order_detail(order_id):
                 else:
                     flash('Оплата удалена')
                     log_action(f"Удалил оплату в заказе #{o.id}")
+            else:
+                flash('Оплата не найдена в этом заказе', 'danger')
 
-        elif 'edit_payment' in request.form and current_user.role in ['admin', 'executive', 'user', 'shop_manager']:
-            p = Payment.query.get(request.form.get('payment_id'))
+        elif 'edit_payment' in request.form and _can_manage_payments(current_user):
+            p = _payment_for_order(request.form.get('payment_id'), o.id)
             if p:
                 new_type = request.form.get('payment_type') or 'cashless'
                 new_comment = (request.form.get('comment') or '').strip()
@@ -3042,8 +3080,10 @@ def order_detail(order_id):
                 db.session.commit()
                 flash('Оплата изменена')
                 log_action(f"Изменил оплату в заказе #{o.id}: {old_amount}→{p.amount} ({old_date}→{p.date})")
+            else:
+                flash('Оплата не найдена в этом заказе', 'danger')
 
-        elif 'add_payment' in request.form:
+        elif 'add_payment' in request.form and _can_manage_payments(current_user):
             p_type = request.form.get('payment_type') or 'cashless'
             comment = (request.form.get('comment') or '').strip()
             if p_type == 'writeoff':
@@ -3135,7 +3175,7 @@ def order_detail(order_id):
             shop_locks = _shop_manager_locks_meta(current_user)
 
             for i, iid in enumerate(ids):
-                it = OrderItem.query.get(int(iid))
+                it = _item_for_order(iid, o.id)
                 if not it:
                     continue
 
@@ -3329,7 +3369,7 @@ def order_detail(order_id):
                     return redirect(return_to)
                 return redirect(url_for('orders.order_detail', order_id=order_id))
 
-            it = OrderItem.query.get(request.form.get('item_id'))
+            it = _item_for_order(request.form.get('item_id'), o.id)
             if it and it.shipped_quantity == 0:
                 try:
                     _record_order_item_history(
@@ -3487,8 +3527,8 @@ def order_detail(order_id):
                     return redirect(return_to)
                 return redirect(url_for('orders.order_detail', order_id=order_id))
 
-            it = OrderItem.query.get(source_id)
-            if not it or it.order_id != o.id:
+            it = _item_for_order(source_id, o.id)
+            if not it:
                 flash('Позиция не найдена')
                 if return_to:
                     return redirect(return_to)
@@ -3946,11 +3986,14 @@ def order_detail(order_id):
 @bp.route('/order/download_payment_file/<int:payment_id>')
 @login_required
 def download_payment_file(payment_id):
+    if not _can_manage_payments(current_user):
+        flash('Доступ запрещен')
+        return redirect(url_for('orders.orders_list'))
     p = Payment.query.get_or_404(payment_id)
     if p.file_path and os.path.exists(p.file_path):
         return send_file(p.file_path, as_attachment=True)
     flash("Файл не найден")
-    return redirect(request.referrer)
+    return redirect(request.referrer or url_for('orders.orders_list'))
 
 @bp.route('/order/<int:order_id>/ship', methods=['POST'])
 @login_required
@@ -3958,11 +4001,22 @@ def order_ship(order_id):
     o = Order.query.get_or_404(order_id)
     return_to = request.form.get('return_to') or request.args.get('return_to')
     if return_to == 'None': return_to = None
+    if not _can_mutate_order(current_user):
+        flash('Доступ запрещен')
+        if return_to:
+            return redirect(return_to)
+        return redirect(url_for('orders.order_detail', order_id=order_id))
     item_id = int(request.form.get('item_id'))
     qty = int(request.form.get('quantity'))
-    item = OrderItem.query.get(item_id)
-
+    item = _item_for_order(item_id, o.id)
     is_xhr = request.headers.get('X-Requested-With') == 'XMLHttpRequest'
+    if not item:
+        flash('Позиция не найдена в этом заказе', 'danger')
+        if is_xhr:
+            return jsonify({'status': 'error', 'message': 'item_not_found'}), 404
+        if return_to:
+            return redirect(return_to)
+        return redirect(url_for('orders.order_detail', order_id=order_id))
 
     # Защита от дублей: если только что (в пределах 30 сек) уже была создана
     # точно такая же отгрузка по этой позиции (совпадают plant/size/field/year
@@ -4313,6 +4367,11 @@ def send_shipment_report(order_id):
     o = Order.query.get_or_404(order_id)
     return_to = request.form.get('return_to') or request.args.get('return_to')
     if return_to == 'None': return_to = None
+    if not _can_mutate_order(current_user):
+        flash('Доступ запрещен')
+        if return_to:
+            return redirect(return_to)
+        return redirect(url_for('orders.order_detail', order_id=order_id))
     
     # --- ЗАЩИТА ОТ ДУБЛИКАТОВ (5 МИНУТ) ---
     cutoff_time = msk_now() - timedelta(minutes=5)
@@ -5302,6 +5361,9 @@ def export_order_print(order_id):
     """Excel одного заказа для печати: тот же формат, что у /orders/export,
     плюс поля «Дата биркования / Дата начала копки / Дата отгрузки».
     """
+    if current_user.role == 'user2':
+        flash('Доступ запрещен')
+        return redirect(url_for('orders.order_detail', order_id=order_id))
     o = Order.query.get_or_404(order_id)
     buf, _n = _build_commercial_workbook([o], with_print_dates=True)
     filename = f'Заказ №{o.id} от {o.date.strftime("%d.%m.%Y")}.xlsx'
@@ -5323,6 +5385,9 @@ def order_print_page(order_id):
     скачивается в формате Excel, а на принтер уходит HTML-копия того же
     макета (включая пустые поля дат под заказом).
     """
+    if current_user.role == 'user2':
+        flash('Доступ запрещен')
+        return redirect(url_for('orders.order_detail', order_id=order_id))
     o = Order.query.get_or_404(order_id)
     items_sorted = sorted(
         o.items or [],

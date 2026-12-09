@@ -18,8 +18,15 @@
 	}
 }
 
+# Не отдаём секреты/служебные пути, даже если за прокси что-то смонтировано.
+(deny_secrets) {
+	@secrets path_regexp (?i)^/(\.git|\.env|\.svn|\.hg|web\.config|\.htaccess|\.htpasswd|\.DS_Store|Thumbs\.db)(/|$)
+	respond @secrets 404
+}
+
 # HTTP без редиректа — Amvera-дверь ERP/TG (прокси Miami → белый IP:80)
 http://{$FLORAFLOW_DOMAIN} {
+	import deny_secrets
 	encode gzip
 	log {
 		output file {$FLORAFLOW_LOG_DIR}/caddy/access-erp-http.log {
@@ -33,6 +40,7 @@ http://{$FLORAFLOW_DOMAIN} {
 }
 
 {$FLORAFLOW_DOMAIN} {
+	import deny_secrets
 	encode gzip
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
@@ -54,6 +62,7 @@ http://{$FLORAFLOW_DOMAIN} {
 }
 
 {$FLORAFLOW_DOMAIN}:8443 {
+	import deny_secrets
 	encode gzip
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
@@ -76,6 +85,7 @@ http://{$FLORAFLOW_DOMAIN} {
 
 # HTTP без редиректа — для Amvera-«двери» (прокси с Miami на белый IP:80)
 http://knyajestvo.ru, http://www.knyajestvo.ru {
+	import deny_secrets
 	encode gzip
 	log {
 		output file {$FLORAFLOW_LOG_DIR}/caddy/access-shop-http.log {
@@ -89,6 +99,7 @@ http://knyajestvo.ru, http://www.knyajestvo.ru {
 }
 
 knyajestvo.ru, www.knyajestvo.ru {
+	import deny_secrets
 	encode gzip
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
@@ -110,6 +121,7 @@ knyajestvo.ru, www.knyajestvo.ru {
 }
 
 knyajestvo.ru:8443, www.knyajestvo.ru:8443 {
+	import deny_secrets
 	encode gzip
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"

@@ -757,6 +757,8 @@ def tg_chat_gap_import(msg_id):
 @bp.route('/expenses/download_template')
 @login_required
 def expenses_download_template():
+    if current_user.role not in ['admin', 'executive', 'shop_manager']:
+        return redirect(url_for('main.index'))
     wb = Workbook()
     ws = wb.active
     ws.append(["Дата", "Код", "Описание", "Сумма", "Тип"])
@@ -3482,6 +3484,9 @@ def build_reconciliation_detail_rows(c_id, f_start, f_end):
 @bp.route('/reports/reconciliation')
 @login_required
 def reports_reconciliation():
+    if not _order_payments_allowed():
+        flash('Недостаточно прав для просмотра акта сверки.', 'danger')
+        return redirect(url_for('main.index'))
     clients = Client.query.all()
     cid = request.args.get('client_id')
     f_start = request.args.get('start_date')
@@ -3706,6 +3711,9 @@ def reports_reconciliation_writeoff_delete():
 @bp.route('/reports/reconciliation/export')
 @login_required
 def reports_reconciliation_export():
+    if not _order_payments_allowed():
+        flash('Недостаточно прав для экспорта акта сверки.', 'danger')
+        return redirect(url_for('main.index'))
     from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
     
     cid = request.args.get('client_id')
@@ -3870,6 +3878,9 @@ def reports_reconciliation_export():
 @login_required
 def reports_reconciliation_export_detail():
     """Детальный Excel в формате отгрузок (как файл Камолова): группы по счёту + оплаты + Итого."""
+    if not _order_payments_allowed():
+        flash('Недостаточно прав для экспорта акта сверки.', 'danger')
+        return redirect(url_for('main.index'))
     from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
 
     cid = request.args.get('client_id')
@@ -6512,7 +6523,10 @@ def invoice_download(inv_id):
 @bp.route('/finance/summary', methods=['GET'])
 @login_required
 def invoices_summary():
-    # Доступ разрешен всем авторизованным (включая менеджеров 'user')
+    # Как в навигации аналитики: admin/executive/shop_manager/user (не user2/brigadier)
+    if not _order_payments_allowed():
+        flash('Недостаточно прав для просмотра реестра заказов.', 'danger')
+        return redirect(url_for('main.index'))
     # Фильтры
     f_client = request.args.get('client_id')
     f_start = request.args.get('start_date')
