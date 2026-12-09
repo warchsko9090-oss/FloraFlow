@@ -684,7 +684,14 @@
                               </form>
                               {% endif %}
                             {% elif current_user.role in ['admin', 'executive', 'user'] and order.status != 'canceled' %}
-                            <button type="button" class="btn btn-link text-primary p-0 btn-sm d-none d-md-inline-block" onclick="showEditPaymentModal({{ p.id }}, '{{ p.date }}', {{ p.amount }}, '{{ p.comment or '' }}', '{{ p.payment_type }}')" title="Редактировать">
+                            <button type="button"
+                                    class="btn btn-link text-primary p-0 btn-sm d-none d-md-inline-block btn-edit-payment"
+                                    data-payment-id="{{ p.id }}"
+                                    data-payment-date="{{ p.date }}"
+                                    data-payment-amount="{{ p.amount }}"
+                                    data-payment-comment="{{ p.comment or '' }}"
+                                    data-payment-type="{{ p.payment_type }}"
+                                    title="Редактировать">
                                 <i class="fas fa-edit"></i>
                             </button>
                             {% if p.file_path %}
@@ -2198,14 +2205,32 @@
         document.getElementById('editPaymentId').value = id;
         document.getElementById('editPaymentDate').value = date;
         document.getElementById('editPaymentAmount').value = amount;
-        document.getElementById('editPaymentComment').value = comment;
+        document.getElementById('editPaymentComment').value = comment || '';
         document.getElementById('editPaymentType').value = payment_type || 'cashless';
         new bootstrap.Modal(document.getElementById('editPaymentModal')).show();
+    }
+    function bindEditPaymentButtons(root) {
+        (root || document).querySelectorAll('.btn-edit-payment').forEach(function(btn) {
+            if (btn.dataset.boundEditPayment === '1') return;
+            btn.dataset.boundEditPayment = '1';
+            btn.addEventListener('click', function() {
+                showEditPaymentModal(
+                    btn.getAttribute('data-payment-id'),
+                    btn.getAttribute('data-payment-date'),
+                    btn.getAttribute('data-payment-amount'),
+                    btn.getAttribute('data-payment-comment') || '',
+                    btn.getAttribute('data-payment-type') || 'cashless'
+                );
+            });
+        });
     }
     {% endif %}
     // Автоматически добавляем hidden return_to ко всем POST формам, если он установлен
     document.addEventListener('DOMContentLoaded', function() {
         setupPhotoUploader('shipmentPhotosInput', 'shipmentPhotosPreview');
+        {% if current_user.role in ['admin', 'executive', 'user'] %}
+        bindEditPaymentButtons(document);
+        {% endif %}
         
         const returnTo = "{{ return_to|e }}";
         if (!returnTo) return;
@@ -2219,8 +2244,11 @@
             }
         });
     });
-    document.addEventListener('htmx:afterSwap', function() {
+    document.addEventListener('htmx:afterSwap', function(evt) {
         setupPhotoUploader('shipmentPhotosInput', 'shipmentPhotosPreview');
+        {% if current_user.role in ['admin', 'executive', 'user'] %}
+        bindEditPaymentButtons(evt && evt.target ? evt.target : document);
+        {% endif %}
     });
 </script>
 
