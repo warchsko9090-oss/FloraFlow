@@ -4044,6 +4044,17 @@ def order_ship(order_id):
 
         db.session.commit()
 
+        # Админ-алерты после списания партии (минус / год ≠ доминирующий).
+        # Не блокируют отгрузку; ошибки глотаются внутри.
+        try:
+            from app.anomaly_engine import check_batch_alerts_after_writeoff
+            check_batch_alerts_after_writeoff(
+                item.plant_id, item.size_id, item.field_id, item.year,
+                qty=qty, doc_id=doc.id, order_id=o.id, source='shipment',
+            )
+        except Exception:
+            pass
+
         if is_xhr:
             return jsonify({'status': 'ok', 'shipped': item.shipped_quantity, 'plan': item.quantity})
 

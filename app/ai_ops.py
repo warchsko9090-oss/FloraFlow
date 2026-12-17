@@ -2021,6 +2021,7 @@ def post_shipment_draft(draft: OpsActionDraft, *, user_id: int | None = None) ->
     from app.digging import clear_plan_after_ship
 
     shipped_rows = 0
+    writeoff_alert_keys = []
     doc = Document(
         doc_type='shipment',
         user_id=user_id,
@@ -2047,6 +2048,9 @@ def post_shipment_draft(draft: OpsActionDraft, *, user_id: int | None = None) ->
         if not field_skips_stock_check(item.field_id):
             stock = get_or_create_stock(item.plant_id, item.size_id, item.field_id, item.year)
             stock.quantity = int(stock.quantity or 0) - left
+            writeoff_alert_keys.append(
+                (item.plant_id, item.size_id, item.field_id, item.year, left)
+            )
         item.shipped_quantity = int(item.shipped_quantity or 0) + left
         shipped_rows += 1
 
@@ -2080,6 +2084,21 @@ def post_shipment_draft(draft: OpsActionDraft, *, user_id: int | None = None) ->
         'document_id': doc.id,
     })
     db.session.commit()
+
+    # Админ-алерты по списанным партиям (без блокировки отгрузки).
+    try:
+        from app.anomaly_engine import check_batch_alerts_after_writeoff
+        for pid_a, sid_a, fid_a, yr_a, qty_a in writeoff_alert_keys:
+            check_batch_alerts_after_writeoff(
+                pid_a, sid_a, fid_a, yr_a,
+                qty=qty_a, doc_id=doc.id, order_id=order.id,
+                source='shipment',
+            )
+    except Exception:
+        current_app.logger.exception(
+            'batch alerts after ai_ops shipment #%s failed', doc.id
+        )
+
     return {
         'ok': True,
         'status': 'posted',
