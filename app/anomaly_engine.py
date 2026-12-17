@@ -33,15 +33,64 @@ from app.anomaly_rules import run_all_detectors
 ANOMALY_ACTION_TYPE = 'anomaly'
 
 
-def _tg_notify_new_anomaly(anomaly):
-    """Шлёт в рабочий TG-чат уведомление при ПЕРВОМ появлении конкретной
-    аномалии. Вызывается из ветки создания в `run_daily_scan`, чтобы не
-    спамить повторными сообщениями в последующие сутки (дедуп по dedup_key).
+def _tg_notify_admins_text(text: str) -> None:
+    """Личка каждому admin с telegram_id. Ошибки глотаем — не роняем поток."""
+    try:
+        from app.models import User
+        from app.telegram import send_chat_message
+    except Exception:
+        return
+    try:
+        admins = (
+            User.query.filter_by(role='admin')
+            .filter(User.telegram_id.isnot(None))
+            .all()
+        )
+    except Exception:
+        return
+    for u in admins:
+        try:
+            ok, err = send_chat_message(u.telegram_id, text)
+            if not ok:
+                current_app.logger.warning(
+                    'admin anomaly notify failed admin=%s err=%s', u.id, err
+                )
+        except Exception:
+            try:
+                current_app.logger.exception(
+                    'admin anomaly notify exception admin=%s', u.id
+                )
+            except Exception:
+                pass
 
-    На данный момент — только для 'stale_reserved' (резерв без движения 14 дн.)
-    по запросу продавцов. Остальные аномалии остаются только в ленте дашборда.
+
+def _tg_notify_new_anomaly(anomaly):
+    """Шлёт уведомление при ПЕРВОМ появлении конкретной аномалии.
+    Вызывается из ветки создания в `run_daily_scan` / sync-хуков, чтобы не
+    спамить повторными сообщениями (дедуп по dedup_key).
+
+    - stale_reserved → рабочий TG-чат orders;
+    - batch_negative / batch_year_dominant_mismatch → личка админам.
+    Остальные аномалии остаются только в ленте дашборда.
     """
     kind = anomaly.get('kind')
+    payload = anomaly.get('payload') or {}
+
+    if kind in ('batch_negative', 'batch_year_dominant_mismatch'):
+        title = anomaly.get('title') or kind
+        details = anomaly.get('details') or ''
+        url = payload.get('url') or anomaly.get('url') or ''
+        lines = [f'⚠️ <b>{title}</b>', details]
+        if url:
+            lines.append(f'Открыть: {url}')
+        text = '\n'.join(lines)
+        try:
+            current_app.logger.warning('batch alert [%s]: %s', kind, details)
+        except Exception:
+            pass
+        _tg_notify_admins_text(text)
+        return
+
     if kind != 'stale_reserved':
         return
 
@@ -50,7 +99,6 @@ def _tg_notify_new_anomaly(anomaly):
     except Exception:
         return
 
-    payload = anomaly.get('payload') or {}
     order_id = payload.get('order_id')
     client = payload.get('client_name') or '—'
     days = payload.get('days_stale')
@@ -535,6 +583,116 @@ def sync_recount_anomaly_for_doc(doc_id):
         try:
             current_app.logger.warning(
                 'sync_recount_anomaly_for_doc(%s) failed: %s', doc_id, e
+            )
+        except Exception:
+            pass
+
+
+def check_batch_alerts_after_writeoff(
+    plant_id, size_id, field_id, year, *,
+    qty=None, doc_id=None, order_id=None, source='shipment',
+):
+    """Сразу после списания партии (shipment/writeoff): две админ-проверки.
+
+    1) остаток plant×size×field×year < 0 → «проверить партию»;
+    2) доминирующий year той же позиции на поле ≠ списываемый → несовпадение.
+
+    Не блокирует отгрузку. Карточки в TgTask (action_type=anomaly) + лог +
+    личка админам при ПЕРВОМ создании. Идемпотентно по dedup_key.
+    """
+    if not plant_id or not size_id or not field_id or year is None:
+        return
+    try:
+        from app.anomaly_rules import (
+            detect_batch_negative_for_key,
+            detect_batch_year_dominant_mismatch,
+        )
+
+        now = msk_now()
+        found = []
+        found.extend(detect_batch_negative_for_key(
+            plant_id, size_id, field_id, year,
+            qty=qty, doc_id=doc_id, order_id=order_id, source=source,
+        ) or [])
+        found.extend(detect_batch_year_dominant_mismatch(
+            plant_id, size_id, field_id, year,
+            qty=qty, doc_id=doc_id, order_id=order_id, source=source,
+        ) or [])
+
+        newly = []
+        for a in found:
+            key = a.get('dedup_key')
+            if not key:
+                continue
+            card = TgTask.query.filter(
+                TgTask.action_type == ANOMALY_ACTION_TYPE,
+                TgTask.dedup_key == key,
+                TgTask.status == 'new',
+            ).first()
+            payload_json = json.dumps(
+                a.get('payload') or {}, ensure_ascii=False, default=str,
+            )
+            if card is None:
+                if _was_manually_acked(key):
+                    continue
+                db.session.add(TgTask(
+                    raw_text=f'[anomaly:{a["kind"]}]',
+                    title=a['title'],
+                    details=a['details'],
+                    action_type=ANOMALY_ACTION_TYPE,
+                    action_payload=payload_json,
+                    status='new',
+                    first_seen_at=now,
+                    last_seen_at=now,
+                    dedup_key=key,
+                    severity=a.get('severity', 'warning'),
+                    assignee_role=_serialize_roles(
+                        a.get('roles') or ['admin']
+                    ),
+                    sender_name='system.anomaly',
+                    source='anomaly',
+                ))
+                newly.append(a)
+            else:
+                card.title = a['title']
+                card.details = a['details']
+                card.action_payload = payload_json
+                card.severity = a.get('severity', card.severity or 'warning')
+                card.last_seen_at = now
+
+        # Минус ушёл — закроем открытую batch_negative по этому ключу.
+        neg_key = (
+            f'batch_negative:plant={plant_id}:size={size_id}'
+            f':field={field_id}:year={year}'
+        )
+        if not any(a.get('kind') == 'batch_negative' for a in found):
+            card = TgTask.query.filter(
+                TgTask.action_type == ANOMALY_ACTION_TYPE,
+                TgTask.dedup_key == neg_key,
+                TgTask.status == 'new',
+            ).first()
+            if card is not None:
+                card.status = 'done'
+                card.completed_at = now
+
+        db.session.commit()
+
+        for a in newly:
+            try:
+                _tg_notify_new_anomaly(a)
+            except Exception:
+                try:
+                    current_app.logger.exception(
+                        'TG notify for batch alert failed'
+                    )
+                except Exception:
+                    pass
+    except Exception as e:
+        db.session.rollback()
+        try:
+            current_app.logger.warning(
+                'check_batch_alerts_after_writeoff(%s,%s,%s,%s) failed: %s',
+                plant_id, size_id, field_id, year, e,
             )
         except Exception:
             pass

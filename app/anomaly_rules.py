@@ -989,6 +989,211 @@ def detect_stock_missing_price(today=None):
     }]
 
 
+# === После списания партии (shipment / writeoff) ============================
+#
+# Два админ-триггера. Не блокируют отгрузку — только карточка/уведомление.
+#   1) batch_negative — остаток plant×size×field×year ушёл в минус;
+#   2) batch_year_dominant_mismatch — списываемый year не совпадает с
+#      доминирующим годом той же позиции (plant+size) на этом поле
+#      (большая часть положительного остатка сидит в другом year).
+
+
+def _batch_label(plant_id, size_id, field_id, year=None):
+    plant = Plant.query.get(plant_id) if plant_id else None
+    size = Size.query.get(size_id) if size_id else None
+    field = Field.query.get(field_id) if field_id else None
+    plant_name = plant.name if plant else '—'
+    size_name = size.name if size else '—'
+    field_name = field.name if field else '—'
+    label = f'«{plant_name} {size_name}», поле {field_name}'
+    if year is not None:
+        label += f', год {year}'
+    return label, plant_name, size_name, field_name
+
+
+def detect_batch_negative_for_key(plant_id, size_id, field_id, year, *, qty=None,
+                                  doc_id=None, order_id=None, source='shipment'):
+    """Остаток партии < 0 после списания → одна аномалия на ключ партии."""
+    if not plant_id or not size_id or not field_id or year is None:
+        return []
+    sb = StockBalance.query.filter_by(
+        plant_id=plant_id, size_id=size_id, field_id=field_id, year=year,
+    ).first()
+    bal = int(sb.quantity or 0) if sb is not None else 0
+    if bal >= 0:
+        return []
+
+    label, plant_name, size_name, field_name = _batch_label(
+        plant_id, size_id, field_id, year,
+    )
+    src = 'отгрузки' if source == 'shipment' else 'списания'
+    qty_bit = f' (−{int(qty)} шт.)' if qty else ''
+    details = (
+        f'После {src}{qty_bit} остаток партии {label} стал {bal} шт. '
+        f'Проверьте партию: год/поле/размер или проведите пересчёт.'
+    )
+    url = f'/order/{order_id}' if order_id else (
+        f'/document/edit/{doc_id}' if doc_id else '/stock'
+    )
+    return [{
+        'dedup_key': (
+            f'batch_negative:plant={plant_id}:size={size_id}'
+            f':field={field_id}:year={year}'
+        ),
+        'kind': 'batch_negative',
+        'severity': 'danger',
+        'title': f'Минус по партии: проверить {label}',
+        'details': details,
+        'url': url,
+        'roles': _ADMIN_ONLY_ROLES,
+        'payload': {
+            'url': url,
+            'plant_id': plant_id,
+            'size_id': size_id,
+            'field_id': field_id,
+            'year': year,
+            'balance': bal,
+            'qty': int(qty) if qty is not None else None,
+            'doc_id': doc_id,
+            'order_id': order_id,
+            'source': source,
+            'plant': plant_name,
+            'size': size_name,
+            'field': field_name,
+        },
+    }]
+
+
+def detect_batch_year_dominant_mismatch(
+    plant_id, size_id, field_id, year, *, qty=None,
+    doc_id=None, order_id=None, source='shipment',
+):
+    """Списываемый year ≠ доминирующий year plant+size на поле.
+
+    «Большая часть» = строго больше половины суммы положительных остатков
+    по (plant, size, field) сидит в другом year.
+    """
+    if not plant_id or not size_id or not field_id or year is None:
+        return []
+
+    siblings = StockBalance.query.filter_by(
+        plant_id=plant_id, size_id=size_id, field_id=field_id,
+    ).all()
+    positives = {}
+    for sb in siblings:
+        q = int(sb.quantity or 0)
+        if q > 0:
+            positives[int(sb.year)] = positives.get(int(sb.year), 0) + q
+    if not positives:
+        return []
+
+    total = sum(positives.values())
+    dominant_year = max(positives, key=positives.get)
+    dominant_qty = positives[dominant_year]
+    if dominant_year == int(year):
+        return []
+    if dominant_qty * 2 <= total:
+        return []  # нет явного большинства
+
+    label, plant_name, size_name, field_name = _batch_label(
+        plant_id, size_id, field_id, year,
+    )
+    src = 'отгрузки' if source == 'shipment' else 'списания'
+    qty_bit = f' {int(qty)} шт.' if qty else ''
+    years_text = ', '.join(
+        f'{y}: {positives[y]} шт'
+        for y in sorted(positives.keys(), reverse=True)
+    )
+    details = (
+        f'После {src}{qty_bit} по {label}: на поле большая часть '
+        f'«{plant_name} {size_name}» учтена годом {dominant_year} '
+        f'({dominant_qty} из {total} шт), а списание шло с года {year}. '
+        f'Остатки по годам: {years_text}. Проверьте год партии.'
+    )
+    url = f'/order/{order_id}' if order_id else (
+        f'/document/edit/{doc_id}' if doc_id else '/stock'
+    )
+    return [{
+        'dedup_key': (
+            f'batch_year_dominant_mismatch:plant={plant_id}:size={size_id}'
+            f':field={field_id}:ship_year={year}'
+        ),
+        'kind': 'batch_year_dominant_mismatch',
+        'severity': 'warning',
+        'title': f'Год партии ≠ доминирующий на поле: {label}',
+        'details': details,
+        'url': url,
+        'roles': _ADMIN_ONLY_ROLES,
+        'payload': {
+            'url': url,
+            'plant_id': plant_id,
+            'size_id': size_id,
+            'field_id': field_id,
+            'year': int(year),
+            'dominant_year': dominant_year,
+            'dominant_qty': dominant_qty,
+            'total_positive': total,
+            'by_year': positives,
+            'qty': int(qty) if qty is not None else None,
+            'doc_id': doc_id,
+            'order_id': order_id,
+            'source': source,
+            'plant': plant_name,
+            'size': size_name,
+            'field': field_name,
+        },
+    }]
+
+
+def detect_negative_stock_batches(today=None):
+    """Ежедневный скан: все StockBalance с quantity < 0 → batch_negative.
+
+    Держит карточки живыми / закрывает, когда минус ушёл. Event-триггер
+    после отгрузки создаёт ту же карточку синхронно.
+    """
+    results = []
+    rows = (
+        db.session.query(StockBalance, Plant, Size, Field)
+        .join(Plant, StockBalance.plant_id == Plant.id)
+        .join(Size, StockBalance.size_id == Size.id)
+        .join(Field, StockBalance.field_id == Field.id)
+        .filter(StockBalance.quantity < 0)
+        .all()
+    )
+    for sb, plant, size, field in rows:
+        label = (
+            f'«{plant.name} {size.name}», поле {field.name}, год {sb.year}'
+        )
+        results.append({
+            'dedup_key': (
+                f'batch_negative:plant={sb.plant_id}:size={sb.size_id}'
+                f':field={sb.field_id}:year={sb.year}'
+            ),
+            'kind': 'batch_negative',
+            'severity': 'danger',
+            'title': f'Минус по партии: проверить {label}',
+            'details': (
+                f'Остаток партии {label} = {int(sb.quantity)} шт. '
+                f'Проверьте партию (год/поле) или проведите пересчёт.'
+            ),
+            'url': '/stock',
+            'roles': _ADMIN_ONLY_ROLES,
+            'payload': {
+                'url': '/stock',
+                'plant_id': sb.plant_id,
+                'size_id': sb.size_id,
+                'field_id': sb.field_id,
+                'year': sb.year,
+                'balance': int(sb.quantity),
+                'plant': plant.name,
+                'size': size.name,
+                'field': field.name,
+                'source': 'daily_scan',
+            },
+        })
+    return results
+
+
 ALL_DETECTORS = [
     detect_debtor_with_new_order,
     detect_stale_ready_orders,
@@ -999,6 +1204,7 @@ ALL_DETECTORS = [
     detect_stale_reserved_orders,
     detect_year_mismatch_with_stock,
     detect_stock_missing_price,
+    detect_negative_stock_batches,
 ]
 
 

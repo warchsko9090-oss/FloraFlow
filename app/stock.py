@@ -1947,6 +1947,8 @@ def documents():
 
             # Карта резервов нужна только для операций, ограниченных свободным остатком
             rmap_local = get_reserved_map() if dt == 'writeoff' else {}
+            # Ключи списанных партий для админ-алертов после commit.
+            writeoff_alert_keys = []
 
             for i in range(len(p_ids)):
                 try: qty = int(q_ids[i])
@@ -2001,6 +2003,7 @@ def documents():
                         raise ValueError(f'Списание {qty} шт по позиции «{name}» превышает свободный остаток {free} шт (резерв: {reserved})')
                     stock.quantity -= qty
                     db.session.add(DocumentRow(document_id=doc.id, plant_id=pid, size_id=sid, field_from_id=ff, year=year, quantity=qty))
+                    writeoff_alert_keys.append((pid, sid, ff, year, qty))
                 
                 elif dt == 'move':
                     sid = int(s_ids[i]); ff = int(f_from[i]); ft = int(f_to[i])
@@ -2058,6 +2061,7 @@ def documents():
                         )
                     stock_ship.quantity -= qty
                     db.session.add(DocumentRow(document_id=doc.id, plant_id=pid, size_id=sid, field_from_id=ff, year=year, quantity=qty))
+                    writeoff_alert_keys.append((pid, sid, ff, year, qty))
                     # если мы создали ghost-заказ, сразу добавим позицию туда тоже
                     if ghost_order:
                         db.session.add(OrderItem(order_id=ghost_order.id, plant_id=pid, size_id=sid, field_id=ff, year=year, quantity=qty, shipped_quantity=qty, price=0))
@@ -2073,6 +2077,26 @@ def documents():
             db.session.commit()
             flash('Документ проведен')
             log_action(f"Создал документ {dt} #{doc.id}")
+
+            # Админ-алерты после списания партий (writeoff/shipment):
+            # минус по ключу и год ≠ доминирующий на поле. Без блокировок.
+            if writeoff_alert_keys:
+                try:
+                    from app.anomaly_engine import check_batch_alerts_after_writeoff
+                    for pid_a, sid_a, fid_a, yr_a, qty_a in writeoff_alert_keys:
+                        check_batch_alerts_after_writeoff(
+                            pid_a, sid_a, fid_a, yr_a,
+                            qty=qty_a, doc_id=doc.id,
+                            order_id=getattr(doc, 'order_id', None),
+                            source=dt,
+                        )
+                except Exception:
+                    try:
+                        current_app.logger.exception(
+                            'batch alerts after %s #%s failed', dt, doc.id
+                        )
+                    except Exception:
+                        pass
         except Exception as e: 
             db.session.rollback()
             flash(f'Error: {e}')
